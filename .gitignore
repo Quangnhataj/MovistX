@@ -1,0 +1,9 @@
+build/
+build_dist/
+dist/
+*.dmg
+*.zip
+*.log
+*.ips
+.DS_Store
+STATE.md
