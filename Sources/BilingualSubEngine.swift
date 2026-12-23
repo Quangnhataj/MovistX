@@ -15,12 +15,15 @@ enum BilingualSubMode: String, CaseIterable {
         }
     }
 
+    private static var cachedCurrent: BilingualSubMode = {
+        let raw = UserDefaults.standard.string(forKey: prefsKey) ?? "bilingual"
+        return BilingualSubMode(rawValue: raw) ?? .bilingual
+    }()
+
     static var current: BilingualSubMode {
-        get {
-            let raw = UserDefaults.standard.string(forKey: prefsKey) ?? "bilingual"
-            return BilingualSubMode(rawValue: raw) ?? .bilingual
-        }
+        get { cachedCurrent }
         set {
+            cachedCurrent = newValue
             UserDefaults.standard.set(newValue.rawValue, forKey: prefsKey)
         }
     }
@@ -58,15 +61,18 @@ final class BilingualSubEngine {
     static let syncOffsetKey = "MovistXBilingualSyncOffset"
     static let defaultSyncOffset: Double = 0.3
 
-    static var syncOffsetSec: Double {
-        get {
-            if UserDefaults.standard.object(forKey: syncOffsetKey) != nil {
-                return UserDefaults.standard.double(forKey: syncOffsetKey)
-            }
-            return defaultSyncOffset
+    private static var cachedSyncOffset: Double = {
+        if UserDefaults.standard.object(forKey: syncOffsetKey) != nil {
+            return UserDefaults.standard.double(forKey: syncOffsetKey)
         }
+        return defaultSyncOffset
+    }()
+
+    static var syncOffsetSec: Double {
+        get { cachedSyncOffset }
         set {
             let clamped = max(-2.0, min(2.0, (newValue * 10.0).rounded() / 10.0))
+            cachedSyncOffset = clamped
             UserDefaults.standard.set(clamped, forKey: syncOffsetKey)
         }
     }
@@ -198,30 +204,37 @@ final class BilingualSubEngine {
     // MARK: - External Subtitle File + Safari Logical Grouping
 
     @discardableResult
-    func loadExternalSubtitleFile(_ path: String) -> Bool {
-        guard let rawData = FileManager.default.contents(atPath: path),
-              let content = String(data: rawData, encoding: .utf8) ?? String(data: rawData, encoding: .isoLatin1) else {
-            return false
+    func loadExternalSubtitleFile(_ path: String, completion: ((Bool) -> Void)? = nil) -> Bool {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let rawData = FileManager.default.contents(atPath: path),
+                  let content = String(data: rawData, encoding: .utf8) ?? String(data: rawData, encoding: .isoLatin1) else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+            let parsed: [SubtitleCue]
+            if ext == "ass" || ext == "ssa" {
+                parsed = Self.parseASS(content)
+            } else {
+                parsed = Self.parseSRTorVTT(content)
+            }
+            guard !parsed.isEmpty else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+
+            let (expanded, groups) = Self.buildLogicalGroups(from: parsed)
+
+            self.lock.lock()
+            self.externalCues = expanded
+            self.externalGroups = groups
+            self.lastPrefetchedGroupIdx = -1
+            self.lastActiveCueKey = ""
+            self.lock.unlock()
+
+            self.prefetchUpcoming(at: 0)
+            DispatchQueue.main.async { completion?(true) }
         }
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-        let parsed: [SubtitleCue]
-        if ext == "ass" || ext == "ssa" {
-            parsed = Self.parseASS(content)
-        } else {
-            parsed = Self.parseSRTorVTT(content)
-        }
-        guard !parsed.isEmpty else { return false }
-
-        let (expanded, groups) = Self.buildLogicalGroups(from: parsed)
-
-        lock.lock()
-        externalCues = expanded
-        externalGroups = groups
-        lastPrefetchedGroupIdx = -1
-        lastActiveCueKey = ""
-        lock.unlock()
-
-        prefetchUpcoming(at: 0)
         return true
     }
 
@@ -236,10 +249,10 @@ final class BilingualSubEngine {
             ?? externalGroups.firstIndex(where: { $0.start >= adj })
             ?? 0
         if curG == lastPrefetchedGroupIdx && adj > 0.5 {
-            // Still ensure next 6 groups aren't missed
+            // Still ensure next 12 groups aren't missed
         }
         lastPrefetchedGroupIdx = curG
-        let upper = min(externalGroups.count, curG + 6)
+        let upper = min(externalGroups.count, curG + 12)
         var toFetch: [(Int, String)] = []
         for gi in curG..<upper {
             if !externalGroups[gi].orig.isEmpty && externalGroups[gi].trans.isEmpty && !externalGroups[gi].isTranslating {
@@ -326,8 +339,8 @@ final class BilingualSubEngine {
             cues[idx].translationArrivedAt = cues[idx].translationArrivedAt > 0 ? cues[idx].translationArrivedAt : now
         }
 
-        // Atomic hold guard: wait up to 0.22s for an in-flight translation so EN + VI appear together
-        if trans.isEmpty && mode != .origOnly && elapsedSinceShown < 0.22 {
+        // Atomic hold guard: wait up to 0.45s for an in-flight translation so EN + VI appear together
+        if trans.isEmpty && mode != .origOnly && elapsedSinceShown < 0.45 {
             if isExternal, cues[idx].groupIndex >= 0, cues[idx].groupIndex < externalGroups.count {
                 let gi = cues[idx].groupIndex
                 if !externalGroups[gi].isTranslating && externalGroups[gi].trans.isEmpty {
@@ -335,6 +348,20 @@ final class BilingualSubEngine {
                     let groupOrig = externalGroups[gi].orig
                     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                         self?.translateExternalGroup(index: gi, origText: groupOrig)
+                    }
+                }
+            } else if !isExternal {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    SubtitleTranslator.shared.translateToVietnamese(orig) { translated in
+                        guard let self, let vi = translated, !vi.isEmpty else { return }
+                        let doneAt = CFAbsoluteTimeGetCurrent()
+                        self.lock.lock()
+                        for i in self.embeddedCues.indices where self.embeddedCues[i].orig == orig && self.embeddedCues[i].trans.isEmpty {
+                            self.embeddedCues[i].trans = vi
+                            self.embeddedCues[i].translationArrivedAt = doneAt
+                        }
+                        self.lock.unlock()
+                        self.onTranslationReady?()
                     }
                 }
             }

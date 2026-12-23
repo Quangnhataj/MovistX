@@ -12,25 +12,34 @@ final class SubtitleTranslator {
 
     private init() {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 4.0
-        cfg.timeoutIntervalForResource = 6.0
-        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 8.0
+        cfg.httpMaximumConnectionsPerHost = 6
         self.session = URLSession(configuration: cfg)
     }
+
+    private static let assTagRegex = try! NSRegularExpression(pattern: #"\{[^}]*\}"#)
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let viDiacriticRegex = try! NSRegularExpression(
+        pattern: "[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+        options: .caseInsensitive
+    )
 
     static func cleanSubtitleText(_ raw: String) -> String {
         var s = raw
         // Remove ASS override tags like {\an8}, {\i1}, etc.
-        s = s.replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+        let nsRange1 = NSRange(s.startIndex..<s.endIndex, in: s)
+        s = assTagRegex.stringByReplacingMatches(in: s, options: [], range: nsRange1, withTemplate: "")
         // Remove simple HTML formatting tags <i>, <b>, <font ...>
-        s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        let nsRange2 = NSRange(s.startIndex..<s.endIndex, in: s)
+        s = htmlTagRegex.stringByReplacingMatches(in: s, options: [], range: nsRange2, withTemplate: "")
         s = s.replacingOccurrences(of: "\r\n", with: "\n")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func looksVietnamese(_ text: String) -> Bool {
-        let pattern = "[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]"
-        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return viDiacriticRegex.firstMatch(in: text, options: [], range: range) != nil
     }
 
     func cachedTranslation(for rawText: String) -> String? {

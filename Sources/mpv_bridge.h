@@ -138,7 +138,7 @@ void movistx_free_render_context(mpv_render_context *ctx);
 void movistx_set_update_callback(mpv_render_context *ctx, mpv_render_update_fn cb, void *cb_ctx);
 uint64_t movistx_render_update(mpv_render_context *ctx);
 void movistx_render_report_swap(mpv_render_context *ctx);
-int movistx_render_current_fbo(mpv_render_context *ctx, int width, int height);
+int movistx_render_current_fbo(mpv_render_context *ctx, int width, int height, int report_swap);
 void movistx_clear_black(void);
 int movistx_command_1(mpv_handle *ctx, const char *a0);
 int movistx_command_2(mpv_handle *ctx, const char *a0, const char *a1);

@@ -7,3 +7,4 @@ dist/
 *.ips
 .DS_Store
 STATE.md
+Vendor/

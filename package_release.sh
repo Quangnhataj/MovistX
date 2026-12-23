@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="1.3.1"
-BUILD_NUM="10"
+VERSION="1.5.2"
+BUILD_NUM="18"
 BUILD_DIR="$ROOT_DIR/build_dist"
 DIST_DIR="$ROOT_DIR/dist"
 APP_OUT="$DIST_DIR/MovistX.app"
@@ -30,6 +30,11 @@ echo "[2/7] Compiling standalone Swift MovistX binary (arm64)..."
 swiftc -target arm64-apple-macosx14.0 -O -swift-version 5 \
   -import-objc-header "$ROOT_DIR/Sources/mpv_bridge.h" \
   "$ROOT_DIR/Sources/MpvEngine.swift" \
+  "$ROOT_DIR/Sources/RqbitManager.swift" \
+  "$ROOT_DIR/Sources/DebridService.swift" \
+  "$ROOT_DIR/Sources/TorrentBridge.swift" \
+  "$ROOT_DIR/Sources/CatalogService.swift" \
+  "$ROOT_DIR/Sources/MovistCatalogView.swift" \
   "$ROOT_DIR/Sources/SubtitleTranslator.swift" \
   "$ROOT_DIR/Sources/BilingualSubEngine.swift" \
   "$ROOT_DIR/Sources/VideoLayerView.swift" \
@@ -39,7 +44,7 @@ swiftc -target arm64-apple-macosx14.0 -O -swift-version 5 \
   "$BUILD_DIR/mpv_gl_helper.o" \
   -L"$IINA_FW" -lmpv.2 \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-  -framework Cocoa -framework QuartzCore -framework OpenGL -framework CoreFoundation \
+  -framework Cocoa -framework QuartzCore -framework OpenGL -framework CoreFoundation -framework WebKit \
   -o "$APP_OUT/Contents/MacOS/MovistX"
 
 echo "[3/7] Bundling thinned arm64 libmpv dylib closure..."
@@ -239,7 +244,15 @@ cat > "$APP_OUT/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "[5/7] Signing embedded Frameworks & MovistX.app..."
+echo "[5/7] Bundling LT3 + rqbit & signing embedded Frameworks + MovistX.app..."
+cp -f "$ROOT_DIR/Sources/lt_stream_daemon.py" "$APP_OUT/Contents/Resources/lt_stream_daemon.py"
+chmod +x "$APP_OUT/Contents/Resources/lt_stream_daemon.py"
+if [ -x "$ROOT_DIR/Vendor/rqbit-darwin-arm64" ]; then
+  cp -f "$ROOT_DIR/Vendor/rqbit-darwin-arm64" "$APP_OUT/Contents/Resources/rqbit"
+  chmod +x "$APP_OUT/Contents/Resources/rqbit"
+  xattr -cr "$APP_OUT/Contents/Resources/rqbit" 2>/dev/null || true
+  codesign --force --sign - "$APP_OUT/Contents/Resources/rqbit" >/dev/null 2>&1 || true
+fi
 for fw in "$FW_OUT"/*.dylib; do
   codesign --force --sign - "$fw" >/dev/null 2>&1
 done
@@ -276,7 +289,7 @@ echo "[7/7] Creating DMG & ZIP distributables..."
 cp -R "$APP_OUT" "$DMG_STAGE/MovistX.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 cat > "$DMG_STAGE/HUONG-DAN-CAI-DAT.txt" <<'TXT'
-MovistX v1.3.1 (Apple Silicon - macOS 14+)
+MovistX v1.4.0 (Apple Silicon - macOS 14+)
 ==========================================
 
 1. Kéo thả MovistX.app vào thư mục Applications.

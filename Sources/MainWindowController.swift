@@ -23,9 +23,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     let engine = MpvEngine()
     private let videoView: VideoLayerView
     private let controlBar = MovistControlBar()
-    private let welcomeCard = MovistWelcomeCard()
+    private let catalogView = MovistCatalogView()
     private let topInfoPill = MovistTopInfoPill()
     private let bilingualSubOverlay = BilingualSubOverlay()
+    private static let embeddedLookaheadSec: Double = 3.5
     private let bilingualEngine = BilingualSubEngine()
     private let toastView = MovistToastView()
 
@@ -38,12 +39,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     private var isBilingualModeActive = false
     private var lastLookaheadFedKey = ""
     private var loggedBilingualSyncCount = 0
+    private var pendingOnlineSubPath: String?
+    private var didAttachOnlineSubForCurrentFile = false
+    private var currentCatalogTitle = ""
+    private var pausedByCatalog = false
+    private var loadGeneration: UInt64 = 0
 
     init() {
         self.videoView = VideoLayerView(engine: engine)
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let winW: CGFloat = min(1060, screenFrame.width * 0.8)
-        let winH: CGFloat = min(640, screenFrame.height * 0.8)
+        let winW: CGFloat = min(1180, screenFrame.width * 0.86)
+        let winH: CGFloat = min(740, screenFrame.height * 0.84)
         let rect = NSRect(
             x: screenFrame.midX - winW / 2,
             y: screenFrame.midY - winH / 2,
@@ -76,7 +82,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         }
 
         setupViews(in: win)
-        welcomeCard.prefillFromClipboardIfNeeded()
         scheduleHudHide()
     }
 
@@ -91,7 +96,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
 
         videoView.translatesAutoresizingMaskIntoConstraints = false
         controlBar.translatesAutoresizingMaskIntoConstraints = false
-        welcomeCard.translatesAutoresizingMaskIntoConstraints = false
+        catalogView.translatesAutoresizingMaskIntoConstraints = false
         topInfoPill.translatesAutoresizingMaskIntoConstraints = false
         bilingualSubOverlay.translatesAutoresizingMaskIntoConstraints = false
         toastView.translatesAutoresizingMaskIntoConstraints = false
@@ -100,7 +105,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         content.addSubview(bilingualSubOverlay)
         content.addSubview(topInfoPill)
         content.addSubview(controlBar)
-        content.addSubview(welcomeCard)
+        content.addSubview(catalogView)
         content.addSubview(toastView)
 
         let subCenterX = bilingualSubOverlay.centerXAnchor.constraint(equalTo: content.centerXAnchor, constant: bilingualSubOverlay.offsetX)
@@ -126,22 +131,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             controlBar.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, multiplier: 0.92),
             controlBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 560),
 
-            welcomeCard.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            welcomeCard.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            catalogView.topAnchor.constraint(equalTo: content.topAnchor),
+            catalogView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            catalogView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            catalogView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
 
             toastView.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             toastView.topAnchor.constraint(equalTo: content.topAnchor, constant: 62)
         ])
 
-        welcomeCard.onPlayURL = { [weak self] target in
+        catalogView.onPlayCatalogStream = { [weak self] stream, imdbId, mediaType, videoId, displayTitle in
+            self?.playCatalogStream(stream: stream, imdbId: imdbId, mediaType: mediaType, videoId: videoId, displayTitle: displayTitle)
+        }
+        catalogView.onPlayURL = { [weak self] target in
             self?.openTarget(target)
         }
-        welcomeCard.onOpenFile = { [weak self] in
+        catalogView.onOpenFile = { [weak self] in
             self?.presentOpenFilePanel()
         }
-        welcomeCard.onCleanCache = { [weak self] in
+        catalogView.onResumePlayback = { [weak self] in
+            self?.toggleCatalog()
+        }
+        catalogView.onCleanCache = { [weak self] in
+            RqbitManager.shared.dropAllTorrents()
             let mb = AppDelegate.clearStremioCache(notify: true)
-            self?.toastView.show(mb > 0 ? String(format: "Đã dọn %.1f MB cache Stremio", mb) : "Cache Stremio đang trống")
+            DispatchQueue.main.async {
+                self?.toastView.show(mb > 0 ? String(format: "Đã dọn %.1f MB cache", mb) : "Đã dọn cache rqbit (0B)")
+            }
         }
 
         topInfoPill.isHidden = true
@@ -150,15 +166,197 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     func openTarget(_ target: String, startSeconds: Double? = nil) {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        loadGeneration &+= 1
+        pendingOnlineSubPath = nil
+        currentCatalogTitle = ""
         MovistWelcomeCard.recordRecent(trimmed)
-        welcomeCard.reloadRecents()
+        catalogView.reloadRecents()
         didAutoResizeForCurrentFile = false
-        welcomeCard.isHidden = true
+        didAttachOnlineSubForCurrentFile = false
+        pausedByCatalog = false
+        catalogView.isHidden = true
+
+        if trimmed.lowercased().hasPrefix("magnet:") {
+            guard let hash = TorrentBridge.infoHash(from: trimmed) else {
+                catalogView.isHidden = false
+                toastView.show("Link magnet không hợp lệ", duration: 3.0)
+                return
+            }
+            let trackers = Self.extractTrackers(fromMagnet: trimmed)
+            let dnTitle = Self.extractDisplayName(fromMagnet: trimmed) ?? "MovistX Stream"
+            currentCatalogTitle = dnTitle
+            window?.title = dnTitle
+            resolveAndLoadTorrent(
+                infoHash: hash,
+                fileIdx: nil,
+                extraTrackers: trackers,
+                displayTitle: dnTitle,
+                startSeconds: startSeconds
+            )
+            return
+        }
+
         topInfoPill.setText("Đang mở luồng…")
         topInfoPill.isHidden = false
+        topInfoPill.alphaValue = 1.0
         engine.load(trimmed, startSeconds: startSeconds)
         window?.makeFirstResponder(videoView)
         showHud()
+    }
+
+    // MARK: - Kho Phim & Stream Hybrid (Debrid CDN -> rqbit 9.1 Rust arm64 P2P)
+
+    private static func extractTrackers(fromMagnet magnet: String) -> [String] {
+        guard let comps = URLComponents(string: magnet) else { return [] }
+        return (comps.queryItems ?? [])
+            .filter { $0.name.lowercased() == "tr" }
+            .compactMap { $0.value?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func extractDisplayName(fromMagnet magnet: String) -> String? {
+        guard let comps = URLComponents(string: magnet) else { return nil }
+        let dn = comps.queryItems?.first(where: { $0.name.lowercased() == "dn" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (dn?.isEmpty == false) ? dn : nil
+    }
+
+    private func resolveAndLoadTorrent(
+        infoHash: String,
+        fileIdx: Int?,
+        extraTrackers: [String],
+        displayTitle: String,
+        startSeconds: Double?
+    ) {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let cleanHash = infoHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        topInfoPill.isHidden = false
+        topInfoPill.alphaValue = 1.0
+        window?.makeFirstResponder(videoView)
+        showHud()
+
+        func startRqbit() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.loadGeneration == gen else { return }
+                self.topInfoPill.setText("Đang kết nối peer (\(RqbitManager.shared.activeEngineDisplayName))…")
+                self.topInfoPill.isHidden = false
+                self.topInfoPill.alphaValue = 1.0
+            }
+            RqbitManager.shared.prepareStreamURL(
+                infoHash: cleanHash,
+                fileIdx: fileIdx,
+                extraTrackers: extraTrackers,
+                title: displayTitle
+            ) { [weak self] streamURL in
+                DispatchQueue.main.async {
+                    guard let self, self.loadGeneration == gen else { return }
+                    guard let streamURL else {
+                        self.catalogView.isHidden = false
+                        self.topInfoPill.isHidden = true
+                        self.toastView.show("Không tìm thấy luồng P2P", duration: 3.0)
+                        return
+                    }
+                    self.topInfoPill.setText("Đang nạp luồng (\(RqbitManager.shared.activeEngineDisplayName))…")
+                    self.engine.load(streamURL, startSeconds: startSeconds)
+                    self.window?.makeFirstResponder(self.videoView)
+                    self.showHud()
+                }
+            }
+        }
+
+        if DebridService.shared.isConfigured {
+            topInfoPill.setText("Đang kết nối \(DebridService.shared.provider.displayName)…")
+            DebridService.shared.resolveDirectURL(infoHash: cleanHash, fileIdx: fileIdx) { [weak self] directURL in
+                DispatchQueue.main.async {
+                    guard let self, self.loadGeneration == gen else { return }
+                    if let directURL {
+                        self.topInfoPill.setText("CDN trực tiếp · Đang nạp…")
+                        self.engine.load(directURL, startSeconds: startSeconds)
+                        self.window?.makeFirstResponder(self.videoView)
+                        self.showHud()
+                    } else {
+                        startRqbit()
+                    }
+                }
+            }
+        } else {
+            startRqbit()
+        }
+    }
+
+    private func playCatalogStream(
+        stream: RankedStream,
+        imdbId: String,
+        mediaType: String,
+        videoId: String,
+        displayTitle: String
+    ) {
+        pendingOnlineSubPath = nil
+        didAttachOnlineSubForCurrentFile = false
+        didAutoResizeForCurrentFile = false
+        pausedByCatalog = false
+        currentCatalogTitle = displayTitle
+
+        CatalogService.shared.fetchBestEnglishSubtitle(
+            type: mediaType,
+            videoId: videoId,
+            releaseHint: stream.filename
+        ) { [weak self] subPath in
+            guard let self, let subPath else { return }
+            DispatchQueue.main.async {
+                self.pendingOnlineSubPath = subPath
+                if !self.engine.snapshotState().isIdle {
+                    self.attachOnlineSubIfNeeded()
+                }
+            }
+        }
+
+        let magnetURL = RqbitManager.shared.buildMagnet(
+            infoHash: stream.infoHash,
+            title: displayTitle,
+            extraTrackers: stream.extraTrackers
+        )
+        MovistWelcomeCard.recordRecent(magnetURL)
+        catalogView.reloadRecents()
+        catalogView.isHidden = true
+        window?.title = displayTitle
+        resolveAndLoadTorrent(
+            infoHash: stream.infoHash,
+            fileIdx: stream.fileIdx,
+            extraTrackers: stream.extraTrackers,
+            displayTitle: displayTitle,
+            startSeconds: nil
+        )
+    }
+
+    func toggleCatalog() {
+        let st = engine.snapshotState()
+        if catalogView.isHidden {
+            if !st.isIdle && !st.isPaused {
+                engine.togglePause()
+                pausedByCatalog = true
+            } else {
+                pausedByCatalog = false
+            }
+            let title = currentCatalogTitle.isEmpty ? (window?.title ?? "Phim đang phát") : currentCatalogTitle
+            catalogView.setResumeAvailable(!st.isIdle, title: title)
+            catalogView.reloadRecents()
+            catalogView.isHidden = false
+            controlBar.isHidden = true
+            topInfoPill.isHidden = true
+            NSCursor.setHiddenUntilMouseMoves(false)
+        } else if !st.isIdle {
+            catalogView.isHidden = true
+            if pausedByCatalog && engine.snapshotState().isPaused {
+                engine.togglePause()
+            }
+            pausedByCatalog = false
+            window?.makeFirstResponder(videoView)
+            showHud()
+        }
     }
 
     func presentOpenFilePanel() {
@@ -195,34 +393,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         panel.allowsOtherFileTypes = true
         panel.begin { [weak self] resp in
             if resp == .OK, let url = panel.url {
-                self?.bilingualEngine.loadExternalSubtitleFile(url.path)
-                self?.engine.addExternalSub(url.path)
-                self?.toastView.show("Đã nạp phụ đề: \(url.lastPathComponent)")
-                if let st = self?.engine.snapshotState() {
-                    self?.updateBilingualEngineState(state: st)
+                self?.bilingualEngine.loadExternalSubtitleFile(url.path) { success in
+                    guard success, let self else { return }
+                    self.engine.addExternalSub(url.path)
+                    self.toastView.show("Đã nạp phụ đề: \(url.lastPathComponent)")
+                    let st = self.engine.snapshotState()
+                    self.updateBilingualEngineState(state: st)
                 }
             }
         }
     }
 
     func presentOpenURLDialog() {
-        let st = engine.snapshotState()
-        if st.isIdle {
-            welcomeCard.isHidden = false
-            welcomeCard.prefillFromClipboardIfNeeded()
-            window?.makeFirstResponder(welcomeCard.urlField)
-            return
-        }
         guard let window else { return }
         let alert = NSAlert()
-        alert.messageText = "Mở link Stremio / URL mới"
-        alert.informativeText = "Paste link (http://localhost:11470/...) để phát ngay bằng MovistX:"
+        alert.messageText = "Mở link Magnet / Stremio / URL"
+        alert.informativeText = "Paste link (magnet:?xt=... hoặc http://localhost:11470/...) để phát ngay bằng MovistX:"
         alert.addButton(withTitle: "Phát ngay")
         alert.addButton(withTitle: "Hủy")
 
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
         if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           clip.hasPrefix("http://") || clip.hasPrefix("https://") || clip.hasPrefix("/") {
+           clip.hasPrefix("magnet:") || clip.hasPrefix("http://") || clip.hasPrefix("https://") || clip.hasPrefix("/") {
             input.stringValue = clip
         }
         alert.accessoryView = input
@@ -259,7 +451,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     private func resizeToVideoAspectIfNeeded(state: MpvPlaybackState) {
-        guard !didAutoResizeForCurrentFile,
+        let isBg = ProcessInfo.processInfo.arguments.contains("--bg") || ProcessInfo.processInfo.environment["MOVISTX_QA_BG"] == "1"
+        guard !isBg, !didAutoResizeForCurrentFile,
               state.videoWidth > 0, state.videoHeight > 0,
               let window, !window.styleMask.contains(.fullScreen) else { return }
         didAutoResizeForCurrentFile = true
@@ -381,14 +574,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     // MARK: - MpvEngineDelegate
 
     func mpvDidStartLoading(target: String) {
-        welcomeCard.isHidden = true
+        catalogView.isHidden = true
         lastLookaheadFedKey = ""
         loggedBilingualSyncCount = 0
         isBilingualModeActive = false
+        didAttachOnlineSubForCurrentFile = false
         stopBilingualSyncTimer()
         bilingualEngine.clearAll()
         bilingualSubOverlay.setLines(orig: "", trans: "", mode: BilingualSubMode.current)
-        window?.title = URL(string: target)?.lastPathComponent ?? "MovistX"
+        if currentCatalogTitle.isEmpty {
+            window?.title = URL(string: target)?.lastPathComponent ?? "MovistX"
+        }
         updateTopPillVisibility(state: engine.snapshotState())
     }
 
@@ -398,7 +594,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         updateTopPillVisibility(state: st)
         controlBar.update(state: st, isFullScreen: window?.styleMask.contains(.fullScreen) == true)
         updateBilingualEngineState(state: st)
+        attachOnlineSubIfNeeded()
         scheduleHudHide()
+    }
+
+    private func attachOnlineSubIfNeeded() {
+        guard !didAttachOnlineSubForCurrentFile,
+              let subPath = pendingOnlineSubPath else { return }
+        let subTracks = engine.listTracks().filter { $0.type == "sub" }
+        let hasTextSub = subTracks.contains { $0.isTextSubtitle }
+        guard !hasTextSub else { return }
+        didAttachOnlineSubForCurrentFile = true
+        bilingualEngine.loadExternalSubtitleFile(subPath) { [weak self] success in
+            guard success, let self else { return }
+            self.engine.addExternalSub(subPath)
+            self.updateBilingualEngineState(state: self.engine.snapshotState())
+            self.toastView.show("Đã tự nạp phụ đề Anh → Song ngữ Việt")
+        }
     }
 
     func mpvDidSeek() {
@@ -408,7 +620,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             bilingualEngine.clearEmbeddedQueue()
         }
         lastLookaheadFedKey = ""
-        syncBilingualOverlay()
+        syncBilingualOverlay(force: true)
     }
 
     func mpvDidEndFile(reason: Int, errorCode: Int, errorText: String?) {
@@ -418,18 +630,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         stopBilingualSyncTimer()
         bilingualEngine.clearAll()
         bilingualSubOverlay.setLines(orig: "", trans: "", mode: BilingualSubMode.current)
+
         if reason == 4 {
-            welcomeCard.isHidden = false
+            catalogView.isHidden = false
             topInfoPill.isHidden = true
             toastView.show("Không phát được: \(errorText ?? "Lỗi \(errorCode)")", duration: 2.5)
         } else if st.isIdle {
-            welcomeCard.isHidden = false
+            catalogView.setResumeAvailable(false, title: "")
+            catalogView.isHidden = false
             topInfoPill.isHidden = true
         }
     }
 
     func mpvWillAutoRecoverStremio(resumeSeconds: Double) {
-        welcomeCard.isHidden = true
+        catalogView.isHidden = true
         topInfoPill.setText("Đang khởi động lại luồng Stremio…")
         topInfoPill.isHidden = false
         topInfoPill.alphaValue = 1.0
@@ -447,6 +661,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         if name == "paused-for-cache" || name == "cache-buffering-state" || name == "cache-speed" ||
             name == "hwdec-current" || name == "video-codec" || name == "height" {
             updateTopPillVisibility(state: state)
+        }
+        if name == "pause" || name == "paused-for-cache" {
+            syncBilingualOverlay(force: true)
         }
         if name == "media-title" && !state.mediaTitle.isEmpty {
             window?.title = state.mediaTitle
@@ -469,11 +686,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
                         rawStart: state.currentSubStart,
                         rawEnd: state.currentSubEnd,
                         currentTimePos: state.timePos,
-                        lookaheadSec: 1.5
+                        lookaheadSec: Self.embeddedLookaheadSec
                     )
                 }
             }
-            syncBilingualOverlay()
+            syncBilingualOverlay(force: true)
         }
     }
 
@@ -496,16 +713,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     private func updateBilingualEngineState(state: MpvPlaybackState) {
         bilingualEngine.onTranslationReady = { [weak self] in
             DispatchQueue.main.async {
-                self?.syncBilingualOverlay()
+                self?.syncBilingualOverlay(force: true)
             }
         }
         let active = computeBilingualActive(state: state)
         isBilingualModeActive = active
         if active {
-            let lookahead = bilingualEngine.hasExternalCues ? 0.0 : 1.5
+            let lookahead = bilingualEngine.hasExternalCues ? 0.0 : Self.embeddedLookaheadSec
             engine.setBilingualOverlayMode(active: true, lookaheadSeconds: lookahead)
             startBilingualSyncTimer()
-            syncBilingualOverlay()
+            syncBilingualOverlay(force: true)
         } else {
             engine.setBilingualOverlayMode(active: false, lookaheadSeconds: 0.0)
             stopBilingualSyncTimer()
@@ -515,9 +732,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
 
     private func startBilingualSyncTimer() {
         guard bilingualSyncTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.syncBilingualOverlay()
+        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            self?.syncBilingualOverlay(force: false)
         }
+        timer.tolerance = 0.015
         RunLoop.main.add(timer, forMode: .common)
         bilingualSyncTimer = timer
     }
@@ -527,9 +745,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         bilingualSyncTimer = nil
     }
 
-    private func syncBilingualOverlay() {
+    private func syncBilingualOverlay(force: Bool = false) {
         let mode = BilingualSubMode.current
         let st = engine.snapshotState()
+        if !force && (st.isBuffering || st.isPaused) { return }
         bilingualSubOverlay.updateScale(st.subScale)
         guard isBilingualModeActive, st.subVisible, !st.isIdle else {
             bilingualSubOverlay.setLines(orig: "", trans: "", mode: mode)
@@ -570,10 +789,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     func videoViewDidReceiveSubtitle(_ path: String) {
-        bilingualEngine.loadExternalSubtitleFile(path)
-        engine.addExternalSub(path)
-        updateBilingualEngineState(state: engine.snapshotState())
-        toastView.show("Đã nạp phụ đề: \(URL(fileURLWithPath: path).lastPathComponent)")
+        bilingualEngine.loadExternalSubtitleFile(path) { [weak self] success in
+            guard success, let self else { return }
+            self.engine.addExternalSub(path)
+            self.updateBilingualEngineState(state: self.engine.snapshotState())
+            self.toastView.show("Đã nạp phụ đề: \(URL(fileURLWithPath: path).lastPathComponent)")
+        }
     }
 
     func videoViewMouseMoved() {
@@ -616,6 +837,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         engine.setVolume(volume)
     }
 
+    func controlBarDidOpenCatalog() {
+        toggleCatalog()
+    }
+
     func controlBarDidOpenURL() {
         presentOpenURLDialog()
     }
@@ -646,8 +871,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
                 }
             },
             onCleanNow: { [weak self] in
+                RqbitManager.shared.dropAllTorrents()
                 let mb = AppDelegate.clearStremioCache(notify: true)
-                self?.toastView.show(mb > 0 ? String(format: "Đã dọn %.1f MB cache Stremio", mb) : "Cache Stremio đang trống")
+                self?.toastView.show(mb > 0 ? String(format: "Đã dọn %.1f MB cache", mb) : "Đã dọn cache rqbit (0B)")
             },
             onAutoTranslateChanged: { [weak self] in
                 guard let self else { return }
@@ -736,6 +962,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             return true
         }
         if mods == [.command] {
+            if chars == "b" { toggleCatalog(); return true }
             if chars == "t" { toggleAlwaysOnTop(); return true }
             if chars == "0" { setWindowScale(0.5); return true }
             if chars == "1" { setWindowScale(1.0); return true }

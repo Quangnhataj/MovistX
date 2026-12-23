@@ -21,6 +21,11 @@ echo "[2/5] Compiling Swift MovistX binary..."
 swiftc -target arm64-apple-macosx14.0 -O -swift-version 5 \
   -import-objc-header "$ROOT_DIR/Sources/mpv_bridge.h" \
   "$ROOT_DIR/Sources/MpvEngine.swift" \
+  "$ROOT_DIR/Sources/RqbitManager.swift" \
+  "$ROOT_DIR/Sources/DebridService.swift" \
+  "$ROOT_DIR/Sources/TorrentBridge.swift" \
+  "$ROOT_DIR/Sources/CatalogService.swift" \
+  "$ROOT_DIR/Sources/MovistCatalogView.swift" \
   "$ROOT_DIR/Sources/SubtitleTranslator.swift" \
   "$ROOT_DIR/Sources/BilingualSubEngine.swift" \
   "$ROOT_DIR/Sources/VideoLayerView.swift" \
@@ -30,7 +35,7 @@ swiftc -target arm64-apple-macosx14.0 -O -swift-version 5 \
   "$BUILD_DIR/mpv_gl_helper.o" \
   -L"$IINA_FW" -lmpv.2 \
   -Xlinker -rpath -Xlinker "$IINA_FW" \
-  -framework Cocoa -framework QuartzCore -framework OpenGL -framework CoreFoundation \
+  -framework Cocoa -framework QuartzCore -framework OpenGL -framework CoreFoundation -framework WebKit \
   -o "$APP_OUT/Contents/MacOS/MovistX"
 
 echo "[3/5] Generating AppIcon.icns..."
@@ -112,9 +117,9 @@ cat > "$APP_OUT/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.1</string>
+    <string>1.5.2</string>
     <key>CFBundleVersion</key>
-    <string>10</string>
+    <string>18</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -134,6 +139,7 @@ cat > "$APP_OUT/Contents/Info.plist" <<'PLIST'
             <key>CFBundleURLSchemes</key>
             <array>
                 <string>movistx</string>
+                <string>magnet</string>
             </array>
         </dict>
     </array>
@@ -165,7 +171,15 @@ cat > "$APP_OUT/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "[5/5] Signing & creating CLI launcher..."
+echo "[5/5] Bundling LT3 + rqbit, signing & creating CLI launcher..."
+cp -f "$ROOT_DIR/Sources/lt_stream_daemon.py" "$APP_OUT/Contents/Resources/lt_stream_daemon.py"
+chmod +x "$APP_OUT/Contents/Resources/lt_stream_daemon.py"
+if [ -x "$ROOT_DIR/Vendor/rqbit-darwin-arm64" ]; then
+  cp -f "$ROOT_DIR/Vendor/rqbit-darwin-arm64" "$APP_OUT/Contents/Resources/rqbit"
+  chmod +x "$APP_OUT/Contents/Resources/rqbit"
+  xattr -cr "$APP_OUT/Contents/Resources/rqbit" 2>/dev/null || true
+  codesign --force --sign - "$APP_OUT/Contents/Resources/rqbit" >/dev/null 2>&1 || true
+fi
 codesign --force --deep --sign - "$APP_OUT"
 xattr -dr com.apple.quarantine "$APP_OUT" 2>/dev/null || true
 mkdir -p "$HOME/bin"

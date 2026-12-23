@@ -6,10 +6,11 @@ final class MpvOpenGLLayer: CAOpenGLLayer {
     weak var engine: MpvEngine?
     private let redrawLock = NSLock()
     private var redrawPending = false
+    private var pendingMpvFrame = false
 
     override init() {
         super.init()
-        isAsynchronous = false
+        isAsynchronous = true
         isOpaque = true
         needsDisplayOnBoundsChange = true
         if let p3 = CGColorSpace(name: CGColorSpace.displayP3) {
@@ -22,7 +23,7 @@ final class MpvOpenGLLayer: CAOpenGLLayer {
         if let other = layer as? MpvOpenGLLayer {
             self.engine = other.engine
         }
-        isAsynchronous = false
+        isAsynchronous = true
         isOpaque = true
         needsDisplayOnBoundsChange = true
         if let p3 = CGColorSpace(name: CGColorSpace.displayP3) {
@@ -71,7 +72,12 @@ final class MpvOpenGLLayer: CAOpenGLLayer {
         let w = Int32((bounds.width * scale).rounded())
         let h = Int32((bounds.height * scale).rounded())
         if let engine {
-            engine.renderFrame(width: w, height: h)
+            redrawLock.lock()
+            let hadPending = pendingMpvFrame
+            pendingMpvFrame = false
+            redrawLock.unlock()
+            let shouldReportSwap = hadPending || engine.checkNeedsFrameUpdate()
+            engine.renderFrame(width: w, height: h, reportSwap: shouldReportSwap)
         } else {
             movistx_clear_black()
         }
@@ -98,6 +104,9 @@ final class MpvOpenGLLayer: CAOpenGLLayer {
             self.redrawPending = false
             self.redrawLock.unlock()
             if self.engine?.checkNeedsFrameUpdate() == true {
+                self.redrawLock.lock()
+                self.pendingMpvFrame = true
+                self.redrawLock.unlock()
                 self.setNeedsDisplay()
             }
         }

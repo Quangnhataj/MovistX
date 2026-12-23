@@ -78,6 +78,8 @@ struct MpvPlaybackState {
     var videoHeight: Int = 0
     var mediaTitle: String = ""
     var trackCount: Int = 0
+    var seekRestartCount: UInt64 = 0
+    var lastSeekRestartPos: Double = 0
 }
 
 final class MpvEngine {
@@ -100,13 +102,22 @@ final class MpvEngine {
     private var currentTarget: String = ""
     private var loadStartCFA: CFAbsoluteTime = 0
     private var didLogFirstFrame = false
+    private var seekStartCFA: CFAbsoluteTime = 0
+    private var isSeekingInFlight = false
     private var lastTimeDispatchCFA: CFAbsoluteTime = 0
     private var lastCacheDispatchCFA: CFAbsoluteTime = 0
+    private var lastBufferingPctDispatchCFA: CFAbsoluteTime = 0
     private var ownedStremioProc: Process?
     private var lastStremioRecoveryCFA: CFAbsoluteTime = 0
+    private var pendingStremioProbeWork: DispatchWorkItem?
+    private var pendingStremioProbeId: UInt64 = 0
     private var userSubDelay: Double = 0.0
     private var bilingualOverlayActive = false
     private var bilingualLookaheadSec: Double = 0.0
+    private var hwdecErrorCount: Int = 0
+    private var lastHwdecErrorCFA: CFAbsoluteTime = 0
+    private var lastHwdecRecoveryCFA: CFAbsoluteTime = 0
+    private var pendingHwdecRecoveryWork: DispatchWorkItem?
 
     var hasRenderContext: Bool {
         renderLock.lock()
@@ -131,10 +142,11 @@ final class MpvEngine {
         setOption("framedrop", "vo")
         setOption("video-sync", "audio")
         // Clean Open-GOP HEVC decode without multi-second hr-seek stalls or gray corrupted frames
-        setOption("hr-seek", "default")
+        setOption("hr-seek", "no")
         setOption("hr-seek-framedrop", "yes")
         setOption("vd-lavc-show-all", "no")
-        setOption("vd-lavc-framedrop", "nonref")
+        setOption("vd-lavc-framedrop", "none")
+        setOption("vd-lavc-software-fallback", "15")
         setOption("hwdec-extra-frames", "8")
         setOption("keep-open", "yes")
         setOption("idle", "yes")
@@ -146,23 +158,27 @@ final class MpvEngine {
         setOption("load-osd-console", "no")
         setOption("load-auto-profiles", "no")
 
-        // Instant HTTP/MKV/Stremio stream loading without mid-cluster reconnect corruption
+        // Instant HTTP/MKV stream loading & agile seeking without mid-cluster corruption
         setOption("demuxer-mkv-probe-video-duration", "no")
         setOption("demuxer-mkv-subtitle-preroll", "no")
-        setOption("demuxer-lavf-probesize", "5000000")
-        setOption("demuxer-lavf-analyzeduration", "2")
+        setOption("demuxer-lavf-probesize", "524288")
+        setOption("demuxer-lavf-analyzeduration", "0.8")
         setOption("network-timeout", "60")
         setOption("force-seekable", "yes")
 
-        // Balanced 4K readahead cushion for fast seek + uninterrupted streaming
-        setOption("stream-buffer-size", "1MiB")
+        // Balanced 60s 4K readahead cushion & instant keyframe range seeking
+        setOption("stream-buffer-size", "512KiB")
         setOption("cache", "yes")
+        setOption("demuxer-seekable-cache", "yes")
+        setOption("cache-pause", "yes")
         setOption("cache-pause-initial", "no")
-        setOption("cache-pause-wait", "3")
-        setOption("demuxer-readahead-secs", "40")
-        setOption("demuxer-hysteresis-secs", "10")
-        setOption("demuxer-max-bytes", "200MiB")
-        setOption("demuxer-max-back-bytes", "40MiB")
+        setOption("cache-pause-wait", "2")
+        setOption("cache-secs", "60")
+        setOption("demuxer-readahead-secs", "60")
+        setOption("demuxer-hysteresis-secs", "0")
+        setOption("demuxer-max-bytes", "256MiB")
+        setOption("demuxer-max-back-bytes", "96MiB")
+        setOption("demuxer-donate-buffer", "yes")
 
         // Movist-style crisp white borderless subtitles + Vietnamese/English priority
         setOption("sub-auto", "fuzzy")
@@ -340,12 +356,12 @@ final class MpvEngine {
         return (flags & UInt64(MPV_RENDER_UPDATE_FRAME)) != 0
     }
 
-    func renderFrame(width: Int32, height: Int32) {
+    func renderFrame(width: Int32, height: Int32, reportSwap: Bool = true) {
         renderLock.lock()
         let ctx = renderCtx
         renderLock.unlock()
         if let ctx {
-            _ = movistx_render_current_fbo(ctx, width, height)
+            _ = movistx_render_current_fbo(ctx, width, height, reportSwap ? 1 : 0)
         } else {
             movistx_clear_black()
         }
@@ -471,11 +487,26 @@ final class MpvEngine {
                     let shouldLog = !self.didLogFirstFrame && self.loadStartCFA > 0
                     if shouldLog { self.didLogFirstFrame = true }
                     let firstMs = shouldLog ? Int(((CFAbsoluteTimeGetCurrent() - self.loadStartCFA) * 1000).rounded()) : 0
+                    let wasSeeking = self.isSeekingInFlight
+                    let seekMs = (wasSeeking && self.seekStartCFA > 0)
+                        ? Int(((CFAbsoluteTimeGetCurrent() - self.seekStartCFA) * 1000).rounded())
+                        : 0
+                    self.isSeekingInFlight = false
+                    self.seekStartCFA = 0
                     self.stateLock.unlock()
                     if shouldLog {
                         let hwNow = self.getStringProperty("hwdec-current", handle: handle) ?? "none"
                         let codecNow = self.getStringProperty("video-codec", handle: handle) ?? ""
                         self.logStderr("[MovistX] first-frame-ms=\(firstMs) hwdec-current=\(hwNow) video-codec=\(codecNow)")
+                    }
+                    if wasSeeking {
+                        var posNow = 0.0
+                        _ = "time-pos".withCString { mpv_get_property(handle, $0, MPV_FORMAT_DOUBLE, &posNow) }
+                        self.stateLock.lock()
+                        self.state.seekRestartCount &+= 1
+                        self.state.lastSeekRestartPos = posNow
+                        self.stateLock.unlock()
+                        self.logStderr(String(format: "[MovistX] seek-restart-ms=%d pos=%.2f", seekMs, posNow))
                     }
 
                 case MPV_EVENT_END_FILE:
@@ -484,6 +515,9 @@ final class MpvEngine {
                     let errText: String? = errCode < 0 ? String(cString: mpv_error_string(Int32(errCode))) : nil
                     self.logStderr("[MovistX] end-file reason=\(reason) errCode=\(errCode) err=\(errText ?? "none")")
                     self.stateLock.lock()
+                    self.pendingStremioProbeId &+= 1
+                    self.pendingStremioProbeWork?.cancel()
+                    self.pendingStremioProbeWork = nil
                     self.state.isBuffering = false
                     self.state.currentSubText = ""
                     let endedTarget = self.currentTarget
@@ -509,10 +543,24 @@ final class MpvEngine {
                         let text = (msg.text.map { String(cString: $0) } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         if !text.isEmpty {
                             self.logStderr("[mpv/\(prefix)] \(text)")
+                            // Track hwdec decode errors for auto-recovery
+                            if prefix == "vd" && (text.contains("Error while decoding frame") || text.contains("Falling back to software")) {
+                                self.stateLock.lock()
+                                self.hwdecErrorCount += 1
+                                self.lastHwdecErrorCFA = CFAbsoluteTimeGetCurrent()
+                                self.stateLock.unlock()
+                            }
                         }
                     }
 
                 case MPV_EVENT_SEEK:
+                    self.stateLock.lock()
+                    if !self.isSeekingInFlight {
+                        self.seekStartCFA = CFAbsoluteTimeGetCurrent()
+                        self.isSeekingInFlight = true
+                    }
+                    self.stateLock.unlock()
+                    self.logStderr("[MovistX] event=MPV_EVENT_SEEK")
                     DispatchQueue.main.async {
                         self.delegate?.mpvDidSeek()
                     }
@@ -570,12 +618,30 @@ final class MpvEngine {
                     logStderr("[MovistX] paused-for-cache=\(bufferingNow)")
                 }
                 state.isBuffering = bufferingNow
+                pendingStremioProbeId &+= 1
+                pendingStremioProbeWork?.cancel()
+                pendingStremioProbeWork = nil
                 if bufferingNow && state.timePos > 1.0 && isLocalStremioURL(currentTarget) {
                     let tgt = currentTarget
                     let pos = state.timePos
-                    stateLock.unlock()
-                    maybeAutoRecoverStremio(target: tgt, resumePos: pos)
-                    return
+                    let probeId = pendingStremioProbeId
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.stateLock.lock()
+                        let shouldProbe = !self.isShuttingDown
+                            && self.pendingStremioProbeId == probeId
+                            && self.state.isBuffering
+                            && self.currentTarget == tgt
+                        if self.pendingStremioProbeId == probeId {
+                            self.pendingStremioProbeWork = nil
+                        }
+                        self.stateLock.unlock()
+                        if shouldProbe {
+                            self.maybeAutoRecoverStremio(target: tgt, resumePos: pos)
+                        }
+                    }
+                    pendingStremioProbeWork = work
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5.0, execute: work)
                 }
             }
         case "cache-buffering-state":
@@ -645,6 +711,13 @@ final class MpvEngine {
                 let hwVal = String(cString: c)
                 state.hwdecCurrent = hwVal
                 logStderr("[MovistX] hwdec-current=\(hwVal)")
+                // Auto-recover hwdec after stable playback period
+                if hwVal.isEmpty && state.hwdecPref == "auto" && hwdecErrorCount >= 3 {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastHwdecRecoveryCFA > 10.0 {
+                        scheduleHwdecRecovery()
+                    }
+                }
             }
         case "video-codec":
             if prop.format == MPV_FORMAT_STRING, let c = movistx_read_event_string(propPtr) {
@@ -678,6 +751,14 @@ final class MpvEngine {
                 shouldNotifyMain = false
             } else {
                 lastCacheDispatchCFA = now
+            }
+        } else if name == "cache-buffering-state" {
+            let pct = state.cacheBufferingPct
+            let now = CFAbsoluteTimeGetCurrent()
+            if pct > 0 && pct < 100 && (now - lastBufferingPctDispatchCFA) < 0.25 {
+                shouldNotifyMain = false
+            } else {
+                lastBufferingPctDispatchCFA = now
             }
         }
         stateLock.unlock()
@@ -823,6 +904,37 @@ final class MpvEngine {
         }
     }
 
+    private func scheduleHwdecRecovery() {
+        stateLock.lock()
+        pendingHwdecRecoveryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let now = CFAbsoluteTimeGetCurrent()
+            let errorCnt = self.hwdecErrorCount
+            let lastErr = self.lastHwdecErrorCFA
+            let hwCurrent = self.state.hwdecCurrent
+            let hwPref = self.state.hwdecPref
+            guard !self.isShuttingDown, hwCurrent.isEmpty, hwPref == "auto", errorCnt >= 3 else {
+                self.stateLock.unlock()
+                return
+            }
+            // Only recover if no new errors in last 5 seconds (stable playback)
+            if now - lastErr < 5.0 {
+                self.stateLock.unlock()
+                return
+            }
+            self.lastHwdecRecoveryCFA = now
+            self.hwdecErrorCount = 0
+            self.stateLock.unlock()
+            self.logStderr("[MovistX] hwdec dropped after decode errors — attempting recovery with hwdec=auto")
+            self.setPropertyAsync("hwdec", "auto")
+        }
+        pendingHwdecRecoveryWork = work
+        stateLock.unlock()
+        commandQueue.asyncAfter(deadline: .now() + 5.0, execute: work)
+    }
+
     private func ensureStremioUnlockedIfNeeded(for urlString: String, completion: @escaping () -> Void) {
         guard isLocalStremioURL(urlString),
               let url = URL(string: urlString),
@@ -865,8 +977,9 @@ final class MpvEngine {
             let cacheSize = (values["cacheSize"] as? NSNumber)?.int64Value ?? 0
             let hardLimit = (values["btDownloadSpeedHardLimit"] as? NSNumber)?.int64Value ?? 0
             let maxConn = (values["btMaxConnections"] as? NSNumber)?.intValue ?? 0
+            let handshakeMs = (values["btHandshakeTimeout"] as? NSNumber)?.intValue ?? 20000
 
-            if cacheSize >= 1_073_741_824 && hardLimit >= 20_000_000 && maxConn >= 100 && maxConn <= 150 {
+            if cacheSize >= 1_073_741_824 && hardLimit >= 20_000_000 && maxConn >= 55 && maxConn <= 80 && handshakeMs <= 5000 {
                 finishOnce()
                 return
             }
@@ -876,7 +989,9 @@ final class MpvEngine {
             postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let payload: [String: Any] = [
                 "cacheSize": 5_368_709_120,
-                "btMaxConnections": 120,
+                "btMaxConnections": 65,
+                "btHandshakeTimeout": 4000,
+                "btRequestTimeout": 3000,
                 "btDownloadSpeedSoftLimit": 20_971_520,
                 "btDownloadSpeedHardLimit": 36_700_160,
                 "btMinPeersForStable": 8,
@@ -885,7 +1000,7 @@ final class MpvEngine {
             postReq.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
             session.dataTask(with: postReq) { [weak self] _, _, _ in
-                self?.logStderr("[MovistX] auto-unlocked Stremio engine (5GB cache, 120 conn, 35MB/s limit)")
+                self?.logStderr("[MovistX] auto-unlocked Stremio engine (5GB cache, 65 conn, 4s handshake, 35MB/s limit)")
                 let parts = url.pathComponents.filter { $0 != "/" }
                 if let hash = parts.first(where: { $0.count == 40 && $0.allSatisfy({ $0.isHexDigit }) }),
                    let rmURL = URL(string: "http://\(host):11470/\(hash)/remove") {
@@ -946,6 +1061,9 @@ final class MpvEngine {
         guard !trimmed.isEmpty, mpv != nil else { return }
         logStderr("[MovistX] loadfile=\(trimmed)" + (startSeconds != nil ? " start=\(startSeconds!)" : ""))
         stateLock.lock()
+        pendingStremioProbeId &+= 1
+        pendingStremioProbeWork?.cancel()
+        pendingStremioProbeWork = nil
         currentTarget = trimmed
         loadStartCFA = CFAbsoluteTimeGetCurrent()
         didLogFirstFrame = false
@@ -1006,10 +1124,14 @@ final class MpvEngine {
 
     func seek(relative seconds: Double) {
         guard let mpv else { return }
+        stateLock.lock()
+        seekStartCFA = CFAbsoluteTimeGetCurrent()
+        isSeekingInFlight = true
+        stateLock.unlock()
         let secStr = String(format: "%.2f", seconds)
         _ = "seek".withCString { a0 in
             secStr.withCString { a1 in
-                "relative".withCString { a2 in
+                "relative+keyframes".withCString { a2 in
                     movistx_command_async_3(mpv, a0, a1, a2)
                 }
             }
@@ -1019,10 +1141,14 @@ final class MpvEngine {
     func seek(absolute seconds: Double) {
         guard let mpv else { return }
         let clamped = max(0.0, seconds)
+        stateLock.lock()
+        seekStartCFA = CFAbsoluteTimeGetCurrent()
+        isSeekingInFlight = true
+        stateLock.unlock()
         let secStr = String(format: "%.2f", clamped)
         _ = "seek".withCString { a0 in
             secStr.withCString { a1 in
-                "absolute".withCString { a2 in
+                "absolute+keyframes".withCString { a2 in
                     movistx_command_async_3(mpv, a0, a1, a2)
                 }
             }
@@ -1205,6 +1331,9 @@ final class MpvEngine {
             return
         }
         isShuttingDown = true
+        pendingStremioProbeId &+= 1
+        pendingStremioProbeWork?.cancel()
+        pendingStremioProbeWork = nil
         let handle = mpv
         let didStartLoop = eventLoopStarted
         mpv = nil

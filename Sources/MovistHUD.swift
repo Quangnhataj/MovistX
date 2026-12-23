@@ -6,6 +6,7 @@ protocol MovistControlBarDelegate: AnyObject {
     func controlBarDidSeekAbsolute(_ seconds: Double)
     func controlBarDidToggleMute()
     func controlBarDidChangeVolume(_ volume: Double)
+    func controlBarDidOpenCatalog()
     func controlBarDidOpenURL()
     func controlBarDidOpenFile()
     func controlBarDidClickSubtitles(from sender: NSView)
@@ -87,9 +88,10 @@ final class MovistControlBar: NSVisualEffectView {
         topRow.alignment = .centerY
         topRow.spacing = 10
 
-        let urlBtn = makeIconButton(symbol: "link", tooltip: "Dán link Stremio / URL (Cmd+U)", action: #selector(urlTapped))
+        let catalogBtn = makeIconButton(symbol: "square.grid.2x2", tooltip: "Kho phim (Cmd+B)", action: #selector(catalogTapped))
+        let urlBtn = makeIconButton(symbol: "link", tooltip: "Dán link Magnet / URL (Cmd+U)", action: #selector(urlTapped))
         let fileBtn = makeIconButton(symbol: "folder", tooltip: "Mở file phim (Cmd+O)", action: #selector(fileTapped))
-        let leftStack = NSStackView(views: [urlBtn, fileBtn])
+        let leftStack = NSStackView(views: [catalogBtn, urlBtn, fileBtn])
         leftStack.spacing = 4
 
         let backBtn = makeIconButton(symbol: "gobackward.10", tooltip: "Tua lùi 10s (←)", action: #selector(backTapped))
@@ -253,6 +255,7 @@ final class MovistControlBar: NSVisualEffectView {
     @objc private func fwdTapped() { delegate?.controlBarDidSeekRelative(10) }
     @objc private func muteTapped() { delegate?.controlBarDidToggleMute() }
     @objc private func volumeMoved(_ sender: NSSlider) { delegate?.controlBarDidChangeVolume(sender.doubleValue) }
+    @objc private func catalogTapped() { delegate?.controlBarDidOpenCatalog() }
     @objc private func urlTapped() { delegate?.controlBarDidOpenURL() }
     @objc private func fileTapped() { delegate?.controlBarDidOpenFile() }
     @objc private func subTapped() { delegate?.controlBarDidClickSubtitles(from: subButton) }
@@ -412,6 +415,7 @@ final class MovistWelcomeCard: NSVisualEffectView {
 
 final class MovistTopInfoPill: NSVisualEffectView {
     private let label = NSTextField(labelWithString: "")
+    private var lastText: String = ""
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -426,10 +430,12 @@ final class MovistTopInfoPill: NSVisualEffectView {
 
         label.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         label.textColor = NSColor(white: 0.92, alpha: 1.0)
+        label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
 
         NSLayoutConstraint.activate([
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 184),
             label.topAnchor.constraint(equalTo: topAnchor, constant: 5),
             label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
@@ -442,6 +448,8 @@ final class MovistTopInfoPill: NSVisualEffectView {
     }
 
     func setText(_ text: String) {
+        guard text != lastText else { return }
+        lastText = text
         label.stringValue = text
     }
 }
@@ -751,15 +759,16 @@ final class MovistPanelViewController: NSViewController {
     private let onCleanNow: () -> Void
     private let onAutoTranslateChanged: (() -> Void)?
 
-    private let segControl = NSSegmentedControl(labels: ["Video", "Âm thanh", "Phụ đề"], trackingMode: .selectOne, target: nil, action: nil)
+    private let segControl = NSSegmentedControl(labels: ["Video", "Âm thanh", "Phụ đề", "Mạng"], trackingMode: .selectOne, target: nil, action: nil)
     private let tabContainer = NSView()
     private let videoPage = NSView()
     private let audioPage = NSView()
     private let subPage = NSView()
+    private let netPage = NSView()
 
     // Shared footer
     private let hwStatusLabel = NSTextField(labelWithString: "—")
-    private let autoCleanCheckbox = NSButton(checkboxWithTitle: "Tự dọn cache Stremio khi thoát", target: nil, action: nil)
+    private let autoCleanCheckbox = NSButton(checkboxWithTitle: "Tự dọn cache torrent khi thoát", target: nil, action: nil)
 
     // Video tab controls
     private let hwdecPopup = NSPopUpButton()
@@ -787,6 +796,11 @@ final class MovistPanelViewController: NSViewController {
     private let subScaleLabel = NSTextField(labelWithString: "100%")
     private let subPosLabel = NSTextField(labelWithString: "96")
     private let subDelayLabel = NSTextField(labelWithString: "0.0s")
+
+    // Network / Debrid tab controls
+    private let debridPopup = NSPopUpButton()
+    private let debridKeyField = NSTextField()
+    private let debridStatusLabel = NSTextField(wrappingLabelWithString: "")
 
     static let autoCleanKey = "MovistXAutoCleanStremioCache"
     static let autoTranslateKey = "MovistXAutoTranslateVi"
@@ -819,16 +833,17 @@ final class MovistPanelViewController: NSViewController {
         view = root
 
         segControl.segmentStyle = .texturedRounded
-        segControl.selectedSegment = max(0, min(2, initialTab))
+        segControl.selectedSegment = max(0, min(3, initialTab))
         segControl.target = self
         segControl.action = #selector(tabChanged)
 
         buildVideoPage()
         buildAudioPage()
         buildSubPage()
+        buildNetPage()
 
         tabContainer.translatesAutoresizingMaskIntoConstraints = false
-        for p in [videoPage, audioPage, subPage] {
+        for p in [videoPage, audioPage, subPage, netPage] {
             p.translatesAutoresizingMaskIntoConstraints = false
             tabContainer.addSubview(p)
             NSLayoutConstraint.activate([
@@ -853,7 +868,7 @@ final class MovistPanelViewController: NSViewController {
         autoCleanCheckbox.target = self
         autoCleanCheckbox.action = #selector(autoCleanTapped)
 
-        let cleanNowBtn = NSButton(title: "Dọn cache Stremio ngay", target: self, action: #selector(cleanNowTapped))
+        let cleanNowBtn = NSButton(title: "Dọn cache / RAM ngay", target: self, action: #selector(cleanNowTapped))
         cleanNowBtn.bezelStyle = .rounded
 
         let rootStack = NSStackView(views: [segControl, tabContainer, sep, hwStatusLabel, autoCleanCheckbox, cleanNowBtn])
@@ -1040,6 +1055,49 @@ final class MovistPanelViewController: NSViewController {
         addBtn.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
+    private func buildNetPage() {
+        let engineHeader = NSTextField(wrappingLabelWithString: "Lõi P2P: libtorrent 2.1 C++ LT3 (arm64 · prefetch Head+Cues · dự phòng rqbit 9.1 · 0B SSD)")
+        engineHeader.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        engineHeader.textColor = NSColor(white: 0.85, alpha: 1.0)
+
+        let tierNote = NSTextField(wrappingLabelWithString: "Tùy chọn CDN (TorBox / Real-Debrid): có key sẽ phát HTTPS trực tiếp (<1s lên hình, tua tức thì); bỏ trống vẫn xem P2P miễn phí.")
+        tierNote.font = NSFont.systemFont(ofSize: 11)
+        tierNote.textColor = .secondaryLabelColor
+
+        debridPopup.removeAllItems()
+        for p in DebridProvider.allCases {
+            debridPopup.addItem(withTitle: p.displayName)
+            debridPopup.lastItem?.representedObject = p.rawValue
+        }
+
+        debridKeyField.placeholderString = "Dán API Key TorBox / Real-Debrid (tùy chọn)"
+        debridKeyField.font = NSFont.systemFont(ofSize: 12)
+        debridKeyField.bezelStyle = .roundedBezel
+
+        let saveBtn = NSButton(title: "Lưu cấu hình Mạng", target: self, action: #selector(saveDebridTapped))
+        saveBtn.bezelStyle = .rounded
+
+        let clearBtn = NSButton(title: "Xóa Key", target: self, action: #selector(clearDebridTapped))
+        clearBtn.bezelStyle = .rounded
+
+        debridStatusLabel.font = NSFont.systemFont(ofSize: 11)
+        debridStatusLabel.textColor = .secondaryLabelColor
+
+        let stack = NSStackView(views: [
+            engineHeader,
+            tierNote,
+            makeLabeledRow("Nguồn phát:", debridPopup),
+            debridKeyField,
+            makeRow([saveBtn, clearBtn]),
+            debridStatusLabel
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        embedStack(stack, in: netPage)
+        debridKeyField.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
     private func embedStack(_ stack: NSStackView, in host: NSView) {
         stack.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(stack)
@@ -1075,6 +1133,7 @@ final class MovistPanelViewController: NSViewController {
         videoPage.isHidden = index != 0
         audioPage.isHidden = index != 1
         subPage.isHidden = index != 2
+        netPage.isHidden = index != 3
     }
 
     func refresh() {
@@ -1145,6 +1204,16 @@ final class MovistPanelViewController: NSViewController {
         } else {
             pgsHintLabel.isHidden = true
         }
+
+        // Network tab
+        let curProvider = DebridService.shared.provider
+        if let idx = debridPopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == curProvider.rawValue }) {
+            debridPopup.selectItem(at: idx)
+        }
+        debridKeyField.stringValue = DebridService.shared.apiKey
+        debridStatusLabel.stringValue = DebridService.shared.isConfigured
+            ? "Đang bật CDN: \(curProvider.displayName) (tự fallback P2P nếu chưa cache)"
+            : "Đang dùng: P2P Miễn phí (\(RqbitManager.shared.activeEngineDisplayName))"
     }
 
     @objc private func tabChanged() { selectTab(segControl.selectedSegment) }
@@ -1231,4 +1300,27 @@ final class MovistPanelViewController: NSViewController {
         UserDefaults.standard.set(autoCleanCheckbox.state == .on, forKey: Self.autoCleanKey)
     }
     @objc private func cleanNowTapped() { onCleanNow() }
+
+    @objc private func saveDebridTapped() {
+        let raw = (debridPopup.selectedItem?.representedObject as? String) ?? DebridProvider.none.rawValue
+        let chosen = DebridProvider(rawValue: raw) ?? .none
+        let key = debridKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if chosen != .none && key.isEmpty {
+            debridStatusLabel.stringValue = "Vui lòng dán API Key trước khi bật \(chosen.displayName)."
+            return
+        }
+        DebridService.shared.provider = chosen
+        DebridService.shared.apiKey = key
+        refresh()
+        debridStatusLabel.stringValue = DebridService.shared.isConfigured
+            ? "Đã lưu ✓ Đang bật \(chosen.displayName)"
+            : "Đã lưu ✓ Đang dùng P2P Miễn phí (\(RqbitManager.shared.activeEngineDisplayName))"
+    }
+
+    @objc private func clearDebridTapped() {
+        DebridService.shared.provider = .none
+        DebridService.shared.apiKey = ""
+        refresh()
+        debridStatusLabel.stringValue = "Đã xóa API Key · Quay về P2P Miễn phí (\(RqbitManager.shared.activeEngineDisplayName))"
+    }
 }

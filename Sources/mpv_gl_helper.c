@@ -53,7 +53,7 @@ void movistx_render_report_swap(mpv_render_context *ctx) {
     mpv_render_context_report_swap(ctx);
 }
 
-int movistx_render_current_fbo(mpv_render_context *ctx, int width, int height) {
+int movistx_render_current_fbo(mpv_render_context *ctx, int width, int height, int report_swap) {
     if (!ctx || width <= 0 || height <= 0) {
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -78,7 +78,9 @@ int movistx_render_current_fbo(mpv_render_context *ctx, int width, int height) {
     };
     int rc = mpv_render_context_render(ctx, params);
     glFlush();
-    mpv_render_context_report_swap(ctx);
+    if (report_swap) {
+        mpv_render_context_report_swap(ctx);
+    }
     return rc;
 }
 
