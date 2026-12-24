@@ -4,10 +4,12 @@ import WebKit
 final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDelegate {
     private let webView: WKWebView
     private var isPageLoaded = false
+    private var gridScanRunning = false
     private var pendingRecents: [String] = []
     private var pendingResume: (available: Bool, title: String) = (false, "")
+    private var viHits: [VietnameseHit] = CatalogService.shared.loadVietnameseHits()
 
-    var onPlayCatalogStream: ((_ stream: RankedStream, _ imdbId: String, _ mediaType: String, _ videoId: String, _ displayTitle: String) -> Void)?
+    var onPlayCatalogStream: ((_ stream: RankedStream, _ imdbId: String, _ mediaType: String, _ videoId: String, _ displayTitle: String, _ dub: Bool) -> Void)?
     var onPlayURL: ((String) -> Void)?
     var onOpenFile: (() -> Void)?
     var onResumePlayback: (() -> Void)?
@@ -78,6 +80,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
         pushJSONToJS(fn: "window.mxSetRecents", encodable: pendingRecents)
         let safeTitle = Self.jsEscape(pendingResume.title)
         webView.evaluateJavaScript("window.mxSetResume(\(pendingResume.available ? "true" : "false"), \(safeTitle));", completionHandler: nil)
+        pushJSONToJS(fn: "window.mxSetViCatalog", encodable: viHits)
         loadCatalog(type: "movie")
     }
 
@@ -123,6 +126,8 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
                     self?.webView.evaluateJavaScript("window.mxSetStreamsError(\(Self.jsEscape(err.localizedDescription)));", completionHandler: nil)
                 }
             }
+        case "probeStream":
+            probeStream(body)
         case "playStream":
             guard let streamObj = body["stream"],
                   let data = try? JSONSerialization.data(withJSONObject: streamObj),
@@ -131,11 +136,41 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             let mediaType = (body["mediaType"] as? String) ?? "movie"
             let videoId = (body["videoId"] as? String) ?? imdbId
             let displayTitle = (body["displayTitle"] as? String) ?? stream.filename
-            onPlayCatalogStream?(stream, imdbId, mediaType, videoId, displayTitle)
+            onPlayCatalogStream?(stream, imdbId, mediaType, videoId, displayTitle, (body["dub"] as? Bool) ?? false)
         case "playURL":
             if let target = body["url"] as? String, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 onPlayURL?(target)
             }
+        case "openExternal":
+            if let u = body["url"] as? String, let url = URL(string: u) {
+                NSWorkspace.shared.open(url)
+            }
+        case "scanViCatalog":
+            scanViCatalog()
+        case "scanGridVi":
+            let raw = body["items"] as? [[String: Any]] ?? []
+            let items = raw.compactMap { d -> CatalogItem? in
+                guard let id = d["id"] as? String, !id.isEmpty else { return nil }
+                return CatalogItem(
+                    id: id,
+                    type: (d["type"] as? String) ?? "movie",
+                    name: (d["name"] as? String) ?? "",
+                    year: (d["year"] as? String) ?? "",
+                    rating: (d["rating"] as? String) ?? "",
+                    poster: (d["poster"] as? String) ?? "",
+                    genres: [],
+                    description: ""
+                )
+            }
+            scanGridVi(items)
+        case "playViHit":
+            guard let idx = body["index"] as? Int, viHits.indices.contains(idx) else { return }
+            let hit = viHits[idx]
+            onPlayCatalogStream?(hit.stream, hit.item.id, hit.item.type, hit.item.id, hit.item.name, true)
+        case "chooseLocalFolder":
+            chooseLocalFolder()
+        case "scanLocal":
+            scanLocal()
         case "openFile":
             onOpenFile?()
         case "resume":
@@ -144,6 +179,127 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             onCleanCache?()
         default:
             break
+        }
+    }
+
+    // MARK: - Phim của tôi (quét thư mục máy)
+
+    private static let localFolderKey = "movistx_local_folder"
+
+    /// Người dùng chọn thư mục phim → lưu vào UserDefaults → quét ngay.
+    private func chooseLocalFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Chọn thư mục phim"
+        panel.message = "MovistX đọc 4MB đầu mỗi file .mkv/.webm để dò track lồng tiếng / sub Việt."
+        panel.begin { [weak self] resp in
+            guard let self, resp == .OK, let url = panel.url else { return }
+            UserDefaults.standard.set(url.path, forKey: Self.localFolderKey)
+            let js = "window.mxSetLocalPath(\(Self.jsEscape(url.path)));"
+            DispatchQueue.main.async {
+                self.webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+            self.scanLocal()
+        }
+    }
+
+    /// Gọi daemon `/scan-local?path=…` rồi đẩy danh sách file + cờ Việt vào JS.
+    private func scanLocal() {
+        let folder = UserDefaults.standard.string(forKey: Self.localFolderKey) ?? ""
+        guard !folder.isEmpty else {
+            pushLocalJS("{error:'Chưa chọn thư mục phim',files:[]}")
+            return
+        }
+        pushLocalJS("{path:\(Self.jsEscape(folder)),loading:true,files:[]}")
+        RqbitManager.shared.ensureStarted { [weak self] ok in
+            guard let self else { return }
+            let enc = folder.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? folder
+            guard ok, let url = URL(string: "\(RqbitManager.shared.baseURL)/scan-local?path=\(enc)") else {
+                self.pushLocalJS("{error:'Không khởi động được daemon quét',files:[]}")
+                return
+            }
+            URLSession.shared.dataTask(with: url) { data, _, _ in
+                guard let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let json = try? JSONSerialization.data(withJSONObject: obj),
+                      let text = String(data: json, encoding: .utf8) else {
+                    self.pushLocalJS("{error:'Daemon trả dữ liệu không hợp lệ',files:[]}")
+                    return
+                }
+                self.pushLocalJS(text)
+            }.resume()
+        }
+    }
+
+    private func pushLocalJS(_ jsonLiteral: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript("window.mxSetLocal(\(jsonLiteral));", completionHandler: nil)
+        }
+    }
+
+    /// Ask the daemon whether one torrent carries Vietnamese audio or subtitles.
+    private func probeStream(_ body: [String: Any]) {
+        guard let hash = body["infoHash"] as? String, let key = body["key"] as? String else { return }
+        let trackers = body["extraTrackers"] as? [String] ?? []
+        let fileIdx = body["fileIdx"] as? Int
+        let report: (String) -> Void = { [weak self] json in
+            DispatchQueue.main.async {
+                self?.webView.evaluateJavaScript("window.mxProbeResult(\(Self.jsEscape(key)), \(json));", completionHandler: nil)
+            }
+        }
+        RqbitManager.shared.ensureStarted { ok in
+            var urlStr = "\(RqbitManager.shared.baseURL)/probe"
+            if let fileIdx { urlStr += "?file_idx=\(max(0, fileIdx))" }
+            guard ok, let url = URL(string: urlStr) else { return report("null") }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = RqbitManager.shared.buildMagnet(infoHash: hash, title: "", extraTrackers: trackers).data(using: .utf8)
+            req.timeoutInterval = 40
+            URLSession.shared.dataTask(with: req) { data, resp, _ in
+                guard (resp as? HTTPURLResponse)?.statusCode == 200, let data,
+                      (try? JSONSerialization.jsonObject(with: data)) != nil,
+                      let json = String(data: data, encoding: .utf8) else { return report("null") }
+                report(json)
+            }.resume()
+        }
+    }
+
+    private func scanViCatalog() {
+        CatalogService.shared.scanVietnameseCatalog(
+            pages: 4,
+            maxProbesPerTitle: 8,
+            probeTimeout: 9.0,
+            concurrency: 6,
+            onHit: { [weak self] hit in
+                guard let self else { return }
+                if !self.viHits.contains(where: { $0.item.id == hit.item.id }) {
+                    self.viHits.append(hit)
+                    self.pushJSONToJS(fn: "window.mxSetViCatalog", encodable: self.viHits)
+                }
+            },
+            onProgress: { [weak self] done, total, found in
+                guard let self, self.isPageLoaded else { return }
+                self.webView.evaluateJavaScript("window.mxViProgress(\(done), \(total), \(found));", completionHandler: nil)
+            },
+            completion: { [weak self] hits in
+                guard let self else { return }
+                self.viHits = hits
+                self.pushJSONToJS(fn: "window.mxSetViCatalog", encodable: hits)
+            }
+        )
+    }
+
+    /// Quét nền tìm bản lồng tiếng cho các thẻ phim đang hiện trên lưới.
+    private func scanGridVi(_ items: [CatalogItem]) {
+        guard isPageLoaded, !gridScanRunning, !items.isEmpty else { return }
+        gridScanRunning = true
+        CatalogService.shared.scanGridVNDub(items: items) { [weak self] ids in
+            guard let self else { return }
+            self.gridScanRunning = false
+            self.pushJSONToJS(fn: "window.mxSetViDubIds", encodable: Array(ids))
         }
     }
 
@@ -344,6 +500,8 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             <div class="tabs">
               <button class="tab active" id="tab-movie" onclick="switchTab('movie')">Phim lẻ</button>
               <button class="tab" id="tab-series" onclick="switchTab('series')">Phim bộ</button>
+              <button class="tab" id="tab-vi" onclick="switchTab('vi')">🇻🇳 Phim tiếng Việt</button>
+              <button class="tab" id="tab-local" onclick="switchTab('local')">Phim của tôi</button>
               <button class="tab" id="tab-recent" onclick="switchTab('recent')">Dán Magnet & Gần đây</button>
             </div>
             <div class="search-wrap">
@@ -359,6 +517,40 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
           <div class="container">
             <div id="gridStatus" class="status-msg">Đang tải kho phim…</div>
             <div id="grid" class="grid"></div>
+
+            <div id="viPanel" class="recent-panel" style="display:none;max-width:none">
+              <div class="box">
+                <div style="font-weight:700;font-size:15px">🇻🇳 Phim có lồng tiếng Việt Nam</div>
+                <div style="font-size:12px;color:#94a3b8;margin-top:4px">
+                  Dò 200 phim top từ nguồn Stremio đã nối sẵn (Cinemeta + Torrentio), đọc header MKV của từng link để tìm track âm thanh tiếng Việt. Kết quả lưu dần vào cache, phim đã dò không dò lại.
+                </div>
+                <div class="input-row" style="flex-wrap:wrap">
+                  <button class="btn primary" id="viScanBtn" onclick="scanViCatalog()">Quét 200 phim top (đa luồng)</button>
+                  <button class="btn" onclick="post({action:'openExternal', url:'https://vieon.vn/'})">VieON</button>
+                  <button class="btn" onclick="post({action:'openExternal', url:'https://fptplay.vn/'})">FPT Play</button>
+                  <button class="btn" onclick="post({action:'openExternal', url:'https://galaxyplay.vn/'})">Galaxy Play</button>
+                  <button class="btn" onclick="post({action:'openExternal', url:'https://www.netflix.com/vn/browse/genre/81718742'})">Netflix lồng tiếng Việt</button>
+                </div>
+                <div id="viProgress" style="font-size:12px;color:#86efac;margin-top:8px"></div>
+              </div>
+              <div id="viGrid" class="grid"></div>
+            </div>
+
+            <div id="localPanel" class="recent-panel" style="display:none;max-width:none">
+              <div class="box">
+                <div style="font-weight:700;font-size:15px">Phim của tôi (file trong máy)</div>
+                <div style="font-size:12px;color:#94a3b8;margin-top:4px">
+                  Chọn thư mục phim. MovistX đọc 4MB đầu mỗi file .mkv/.webm, dò track âm thanh và phụ đề tiếng Việt bằng hàm mkv_vietnamese.
+                </div>
+                <div class="input-row" style="flex-wrap:wrap">
+                  <button class="btn primary" onclick="post({action:'chooseLocalFolder'})">Chọn thư mục phim</button>
+                  <button class="btn" onclick="post({action:'scanLocal'})">Quét lại</button>
+                  <span id="localPath" style="font-size:12px;color:#94a3b8;align-self:center"></span>
+                </div>
+                <div id="localStatus" style="font-size:12px;color:#86efac;margin-top:8px"></div>
+              </div>
+              <div id="localGrid" class="grid"></div>
+            </div>
 
             <div id="recentPanel" class="recent-panel">
               <div class="box">
@@ -401,6 +593,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
                   <button class="pill" onclick="setFilter('4k', this)">4K HDR</button>
                   <button class="pill" onclick="setFilter('1080', this)">1080p</button>
                   <button class="pill" onclick="setFilter('light', this)">Nhẹ &lt;10 GB</button>
+                  <button class="pill" id="viPill" onclick="scanVietnamese(this)">🇻🇳 Dò lồng tiếng</button>
                 </div>
                 <div id="streamList" class="stream-list"></div>
               </div>
@@ -424,20 +617,27 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             const el = document.getElementById('tab-' + tab);
             if (el) el.classList.add('active');
             const isRecent = (tab === 'recent');
-            document.getElementById('grid').style.display = isRecent ? 'none' : 'grid';
-            document.getElementById('gridStatus').style.display = isRecent ? 'none' : 'block';
+            const isVi = (tab === 'vi');
+            const isLocal = (tab === 'local');
+            const hideGrid = isRecent || isVi || isLocal;
+            document.getElementById('grid').style.display = hideGrid ? 'none' : 'grid';
+            document.getElementById('gridStatus').style.display = hideGrid ? 'none' : 'block';
             document.getElementById('recentPanel').style.display = isRecent ? 'block' : 'none';
-            if (!isRecent) {
+            document.getElementById('viPanel').style.display = isVi ? 'block' : 'none';
+            document.getElementById('localPanel').style.display = isLocal ? 'block' : 'none';
+            if (!hideGrid) {
               document.getElementById('grid').innerHTML = '';
               document.getElementById('gridStatus').textContent = 'Đang tải kho phim…';
               post({ action: 'loadCatalog', type: tab });
+            } else if (isLocal && !localLoaded) {
+              post({ action: 'scanLocal' });
             }
           }
 
           function onSearchInput() {
             clearTimeout(searchTimer);
             const q = document.getElementById('searchBox').value.trim();
-            if (!q) { switchTab(currentTab === 'recent' ? 'movie' : currentTab); return; }
+            if (!q) { switchTab((currentTab === 'recent' || currentTab === 'vi' || currentTab === 'local') ? 'movie' : currentTab); return; }
             searchTimer = setTimeout(doSearchNow, 380);
           }
 
@@ -445,6 +645,8 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             const q = document.getElementById('searchBox').value.trim();
             if (!q) return;
             document.getElementById('recentPanel').style.display = 'none';
+            document.getElementById('viPanel').style.display = 'none';
+            document.getElementById('localPanel').style.display = 'none';
             document.getElementById('grid').style.display = 'grid';
             document.getElementById('gridStatus').style.display = 'block';
             document.getElementById('gridStatus').textContent = 'Đang tìm "' + q + '"…';
@@ -452,7 +654,22 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             post({ action: 'search', query: q });
           }
 
+          let lastGrid = { items: [] };
+          let viDubIds = new Set();
+
           window.mxSetGrid = function(items) {
+            lastGrid.items = items || [];
+            renderGrid();
+            if (lastGrid.items.length) {
+              post({
+                action: 'scanGridVi',
+                items: lastGrid.items.map(i => ({ id: i.id, type: i.type, name: i.name, year: i.year, rating: i.rating, poster: i.poster }))
+              });
+            }
+          };
+
+          function renderGrid() {
+            const items = lastGrid.items;
             const grid = document.getElementById('grid');
             const st = document.getElementById('gridStatus');
             if (!items || !items.length) {
@@ -466,6 +683,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
               <div class="card" onclick='openItem(${JSON.stringify(it.type)}, ${JSON.stringify(it.id)})'>
                 <div class="poster-box">
                   ${it.poster ? `<img loading="lazy" src="${esc(it.poster)}">` : ''}
+                  ${viDubIds.has(it.id) ? '<div class="rating-pill" style="left:8px;right:auto;background:rgba(34,197,94,0.92);color:#052e16;border-color:rgba(34,197,94,0.7)">🇻🇳 Lồng tiếng</div>' : ''}
                   ${it.rating ? `<div class="rating-pill">★ ${esc(it.rating)}</div>` : ''}
                 </div>
                 <div class="card-meta">
@@ -474,6 +692,67 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
                 </div>
               </div>
             `).join('');
+          }
+
+          window.mxSetViDubIds = function(ids) {
+            viDubIds = new Set(ids || []);
+            if (lastGrid.items.length && currentTab !== 'recent' && currentTab !== 'vi') renderGrid();
+          };
+
+          // ---- Phim của tôi (file .mkv/.webm trong máy) ----
+          let localLoaded = false;
+          let localFiles = [];
+
+          function fmtSize(b) {
+            if (!b && b !== 0) return '';
+            if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' GB';
+            if (b >= 1048576) return Math.round(b / 1048576) + ' MB';
+            return Math.round(b / 1024) + ' KB';
+          }
+
+          window.mxSetLocalPath = function(p) {
+            document.getElementById('localPath').textContent = p || '';
+          };
+
+          window.mxSetLocal = function(res) {
+            localLoaded = true;
+            const st = document.getElementById('localStatus');
+            const grid = document.getElementById('localGrid');
+            if (!res) { st.textContent = ''; grid.innerHTML = ''; return; }
+            if (res.path) document.getElementById('localPath').textContent = res.path;
+            if (res.loading) { st.textContent = 'Đang đọc header từng file…'; grid.innerHTML = ''; return; }
+            if (res.error) { st.textContent = res.error; grid.innerHTML = ''; return; }
+            localFiles = res.files || [];
+            if (!localFiles.length) { st.textContent = 'Không tìm thấy file .mkv/.webm nào trong thư mục.'; grid.innerHTML = ''; return; }
+            const dubbed = localFiles.filter(f => f.vi_audio).length;
+            const subbed = localFiles.filter(f => f.vi_sub).length;
+            st.textContent = `${localFiles.length} file · ${dubbed} có lồng tiếng Việt · ${subbed} có sub Việt` + (res.truncated ? ' · đã dừng ở 5000 file' : '');
+            grid.innerHTML = localFiles.map((f, i) => {
+              let tag;
+              if (f.vi_audio) tag = '<span class="tag good">🇻🇳 Lồng tiếng Việt</span>';
+              else if (f.vi_sub) tag = '<span class="tag cyan">🇻🇳 Sub Việt</span>';
+              else if (f.known) tag = '<span class="tag">Không có track Việt</span>';
+              else tag = '<span class="tag warn">❔ Không đọc được header</span>';
+              return `
+                <div class="card" onclick="playLocal(${i})">
+                  <div class="poster-box">
+                    <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:34px">🎬</div>
+                    <div class="rating-pill" style="left:8px;right:auto">${esc(fmtSize(f.size))}</div>
+                  </div>
+                  <div class="card-meta">
+                    <div class="card-title" title="${esc(f.path)}">${esc(f.name)}</div>
+                    <div class="card-sub">${esc(f.dir || '.')}</div>
+                    <div class="stream-tags">${tag}</div>
+                  </div>
+                </div>
+              `;
+            }).join('');
+          };
+
+          function playLocal(idx) {
+            const f = localFiles[idx];
+            if (!f || !f.path) return;
+            post({ action: 'playURL', url: f.path });
           };
 
           window.mxSetGridError = function(msg) {
@@ -481,7 +760,47 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             document.getElementById('gridStatus').textContent = 'Lỗi tải danh sách: ' + msg;
           };
 
+          let viHits = [];
+          function renderViCatalog() {
+            const grid = document.getElementById('viGrid');
+            if (!viHits.length) {
+              grid.innerHTML = '<div class="status-msg">Chưa có phim lồng tiếng Việt trong danh sách. Bấm "Quét phim lồng tiếng Việt" để dò.</div>';
+              return;
+            }
+            grid.innerHTML = viHits.map((h, i) => `
+              <div class="card">
+                <div class="poster-box" onclick='openItem(${JSON.stringify(h.item.type)}, ${JSON.stringify(h.item.id)})'>
+                  ${h.item.poster ? `<img loading="lazy" src="${esc(h.item.poster)}">` : ''}
+                  <div class="rating-pill" style="color:#86efac">🇻🇳 VI</div>
+                </div>
+                <div class="card-meta">
+                  <div class="card-title">${esc(h.item.name)}</div>
+                  <div class="card-sub">${esc(h.item.year || (h.item.type === 'series' ? 'Phim bộ' : 'Phim lẻ'))} · ${esc(h.stream.quality)}</div>
+                  <button class="btn primary" style="width:100%;margin-top:8px;padding:5px 8px" onclick="playViHit(${i})">▶ Phát (Lồng tiếng Việt)</button>
+                </div>
+              </div>
+            `).join('');
+          }
+          window.mxSetViCatalog = function(hits) {
+            viHits = hits || [];
+            renderViCatalog();
+          };
+          window.mxViProgress = function(done, total, found) {
+            const prog = document.getElementById('viProgress');
+            if (!total) prog.textContent = `Đã dò hết phim trong cache · ${found} phim có lồng tiếng Việt`;
+            else if (done < total) prog.textContent = `Đang dò ${done}/${total} phim · ${found} có lồng tiếng Việt…`;
+            else prog.textContent = `Xong: dò ${total} phim · ${found} có lồng tiếng Việt`;
+            document.getElementById('viScanBtn').disabled = false;
+          };
+          function scanViCatalog() {
+            document.getElementById('viScanBtn').disabled = true;
+            document.getElementById('viProgress').textContent = 'Đang lấy 200 phim top và dò đa luồng…';
+            post({ action: 'scanViCatalog' });
+          }
+          function playViHit(idx) { post({ action: 'playViHit', index: idx }); }
+
           function openItem(type, id) {
+            detailDub = viDubIds.has(id);
             document.getElementById('modalBg').style.display = 'block';
             document.getElementById('heroTitle').textContent = 'Đang tải thông tin…';
             document.getElementById('heroSub').textContent = '';
@@ -533,8 +852,48 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             post({ action: 'loadStreams', type: 'series', videoId: currentVideoId });
           }
 
+          let viResults = {}, viQueue = [], viTotal = 0, viRun = 0;
+          function viKey(s) { return viRun + ':' + s.infoHash + ':' + (s.fileIdx == null ? '' : s.fileIdx); }
+          function viScore(s) { const r = viResults[viKey(s)]; return r && r.audio ? 1 : 0; }
+          function viBadge(s) {
+            const r = viResults[viKey(s)];
+            if (r === undefined) {
+              if (s.viDub) return '<span class="tag good">🇻🇳 Lồng tiếng Việt</span>';
+              if (s.viSub) return '<span class="tag cyan">🇻🇳 Sub Việt</span>';
+              return '';
+            }
+            if (r === 'wait') return '<span class="tag">⏳ đang dò</span>';
+            if (!r || !r.known) return '<span class="tag">❔ không đọc được</span>';
+            let h = '';
+            if (r.audio) h += '<span class="tag good">🇻🇳 Lồng tiếng Việt</span>';
+            if (r.sub) h += '<span class="tag good">🇻🇳 Sub Việt' + (r.external ? ' (file rời, chưa tự nạp)' : '') + '</span>';
+            return h || '<span class="tag">Không có lồng tiếng</span>';
+          }
+          function viNext() {
+            const s = viQueue.shift();
+            if (!s) return;
+            viResults[viKey(s)] = 'wait';
+            post({ action: 'probeStream', key: viKey(s), infoHash: s.infoHash, fileIdx: s.fileIdx, extraTrackers: s.extraTrackers });
+          }
+          function scanVietnamese(btn) {
+            setFilter('vi', btn);
+            if (viTotal) return;
+            viQueue = currentStreams.slice();
+            viTotal = viQueue.length;
+            for (let i = 0; i < 3; i++) viNext();
+            renderStreams();
+          }
+          window.mxProbeResult = function(key, result) {
+            if (!key.startsWith(viRun + ':') || viResults[key] !== 'wait') return;
+            viResults[key] = result;
+            viNext();
+            renderStreams();
+          };
+
           window.mxSetStreams = function(streams) {
             currentStreams = streams || [];
+            viRun++; viResults = {}; viQueue = []; viTotal = 0;
+            if (currentFilter === 'vi') { currentFilter = 'rec'; document.querySelectorAll('#filterPills .pill').forEach((p, i) => p.classList.toggle('active', i === 0)); }
             renderStreams();
           };
           window.mxSetStreamsError = function(msg) {
@@ -561,6 +920,8 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
               filtered = currentStreams.filter(s => s.quality.startsWith('4K'));
             } else if (currentFilter === '1080') {
               filtered = currentStreams.filter(s => s.quality === '1080p');
+            } else if (currentFilter === 'vi') {
+              filtered = currentStreams.slice().sort((a, b) => viScore(b) - viScore(a));
             } else if (currentFilter === 'light') {
               filtered = currentStreams.filter(s => s.sizeGB > 0 && s.sizeGB <= 10.0);
             }
@@ -568,10 +929,16 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
               list.innerHTML = '<div class="status-msg">Không có link trong bộ lọc này — thử bấm "Tất cả".</div>';
               return;
             }
-            list.innerHTML = filtered.map((s, i) => {
+            let head = '';
+            if (currentFilter === 'vi') {
+              const done = Object.values(viResults).filter(r => r !== 'wait').length;
+              const found = currentStreams.filter(s => viScore(s) > 0).length;
+              head = `<div class="status-msg">${done < viTotal ? 'Đang dò' : 'Đã dò'} ${done}/${viTotal} link — ${found} link có lồng tiếng Việt</div>`;
+            }
+            list.innerHTML = head + filtered.map((s, i) => {
               const qCls = s.quality.startsWith('4K') ? 'q-4k' : 'q-1080';
               const seedCls = s.seeders >= 100 ? 'good' : (s.seeders >= 30 ? 'warn' : '');
-              const subBadge = s.hasLikelyEnSub ? `<span class="tag good">🔤 Có Sub Anh</span>` : `<span class="tag cyan">🌐 Tự nạp Sub Anh</span>`;
+              const subBadge = s.directURL ? '' : (s.hasLikelyEnSub ? `<span class="tag good">🔤 Có Sub Anh</span>` : `<span class="tag cyan">🌐 Tự nạp Sub Anh</span>`);
               const codecBadge = s.codec === 'AV1' ? `<span class="tag warn">⚠️ AV1</span>` : (s.codec ? `<span class="tag">⚡ M2 ${esc(s.codec)}</span>` : '');
               const recBadge = s.isRecommended ? `<span class="tag good">★ Mượt nhất</span>` : '';
               return `
@@ -580,9 +947,8 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
                     <div class="stream-name">${esc(s.filename || s.title)}</div>
                     <div class="stream-tags">
                       <span class="tag ${qCls}">${esc(s.quality)}</span>
-                      <span class="tag ${seedCls}">👤 ${s.seeders}</span>
-                      <span class="tag">💾 ${esc(s.sizeLabel)}</span>
-                      ${subBadge}${codecBadge}${recBadge}
+                      ${s.directURL ? '' : `<span class="tag ${seedCls}">👤 ${s.seeders}</span><span class="tag">💾 ${esc(s.sizeLabel)}</span>`}
+                      ${viBadge(s)}${subBadge}${codecBadge}${recBadge}
                     </div>
                   </div>
                   <button class="btn primary" style="flex-shrink:0">Phát</button>
@@ -594,6 +960,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
           function pickStream(idx) {
             const s = currentStreams[idx];
             if (!s || !currentDetail) return;
+            viRun++; viResults = {}; viQueue = []; viTotal = 0;
             document.getElementById('streamList').innerHTML = '<div class="status-msg">Đang kết nối luồng phim…</div>';
             post({
               action: 'playStream',
@@ -601,6 +968,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
               imdbId: currentDetail.item.id,
               mediaType: currentDetail.item.type,
               videoId: currentVideoId || currentDetail.item.id,
+              dub: detailDub ? true : null,
               displayTitle: currentDetail.item.name
             });
           }

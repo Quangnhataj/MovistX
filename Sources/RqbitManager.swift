@@ -50,6 +50,8 @@ final class RqbitManager {
     private var startWaiters: [(Bool) -> Void] = []
     private var activeTorrentIDs: Set<Int> = []
     private var prepareToken: UInt64 = 0
+    private var latestHash = ""
+    private var isStopped = false // set on quit: never (re)spawn afterwards
     private var probedLT3 = false
     private var cachedLT3Launcher: (python: URL, script: URL)?
     private(set) var useLT3Backend: Bool = false
@@ -301,6 +303,11 @@ final class RqbitManager {
             do {
                 try proc.run()
                 stateLock.lock()
+                if isStopped {
+                    stateLock.unlock()
+                    kill(proc.processIdentifier, SIGKILL)
+                    return false
+                }
                 serverProc = proc
                 didPurgeOnBoot = false
                 useLT3Backend = true
@@ -343,6 +350,11 @@ final class RqbitManager {
         do {
             try proc.run()
             stateLock.lock()
+            if isStopped {
+                stateLock.unlock()
+                kill(proc.processIdentifier, SIGKILL)
+                return false
+            }
             serverProc = proc
             didPurgeOnBoot = false
             useLT3Backend = false
@@ -477,6 +489,7 @@ final class RqbitManager {
         stateLock.lock()
         prepareToken &+= 1
         let token = prepareToken
+        latestHash = cleanHash
         let oldIDs = Array(activeTorrentIDs)
         activeTorrentIDs.removeAll()
         stateLock.unlock()
@@ -514,7 +527,15 @@ final class RqbitManager {
                 req.timeoutInterval = 28.0
 
                 self.session.dataTask(with: req) { [weak self] data, resp, err in
-                    guard let self, self.isCurrentToken(token) else { return }
+                    guard let self else { return }
+                    guard self.isCurrentToken(token) else {
+                        // Superseded while waiting for metadata: the daemon still added it, so remove it
+                        // (LT3 ids are never reused) or it keeps downloading beside the new stream.
+                        if let data, let stale = try? JSONDecoder().decode(LT3CreateResponse.self, from: data) {
+                            self.deleteTorrent(id: stale.id, synchronous: false)
+                        }
+                        return
+                    }
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                     guard err == nil,
                           (200...299).contains(code),
@@ -526,10 +547,15 @@ final class RqbitManager {
                         return
                     }
                     self.stateLock.lock()
-                    if self.prepareToken == token {
+                    let current = self.prepareToken == token
+                    if current {
                         self.activeTorrentIDs.insert(parsed.id)
                     }
                     self.stateLock.unlock()
+                    guard current else {
+                        self.deleteTorrent(id: parsed.id, synchronous: false)
+                        return
+                    }
 
                     let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
                     self.log("LT3 metadata ready in \(elapsedMs)ms id=\(parsed.id) fileIdx=\(parsed.file_idx) file=\(parsed.file_name)")
@@ -551,7 +577,13 @@ final class RqbitManager {
             req.timeoutInterval = 28.0
 
             self.session.dataTask(with: req) { [weak self] data, resp, err in
-                guard let self, self.isCurrentToken(token) else { return }
+                guard let self else { return }
+                guard self.isCurrentToken(token) else {
+                    if let data, let stale = try? JSONDecoder().decode(RqbitCreateResponse.self, from: data) {
+                        self.deleteSupersededRqbit(id: stale.id, hash: cleanHash)
+                    }
+                    return
+                }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard err == nil,
                       (200...299).contains(code),
@@ -566,10 +598,15 @@ final class RqbitManager {
 
                 let tid = parsed.id
                 self.stateLock.lock()
-                if self.prepareToken == token {
+                let current = self.prepareToken == token
+                if current {
                     self.activeTorrentIDs.insert(tid)
                 }
                 self.stateLock.unlock()
+                guard current else {
+                    self.deleteSupersededRqbit(id: tid, hash: cleanHash)
+                    return
+                }
 
                 let files = parsed.details.files
                 let chosenIdx = self.pickVideoFileIndex(from: files, preferredZeroBasedIdx: fileIdx)
@@ -582,6 +619,14 @@ final class RqbitManager {
                 }
             }.resume()
         }
+    }
+
+    /// rqbit reuses the id for a repeated hash, so never delete the one the newest request wants.
+    private func deleteSupersededRqbit(id: Int, hash: String) {
+        stateLock.lock()
+        let stillWanted = (hash == latestHash)
+        stateLock.unlock()
+        if !stillWanted { deleteTorrent(id: id, synchronous: false) }
     }
 
     private func isCurrentToken(_ token: UInt64) -> Bool {
@@ -646,6 +691,7 @@ final class RqbitManager {
     func dropAllTorrents() {
         stateLock.lock()
         prepareToken &+= 1
+        latestHash = ""
         let isLT3 = useLT3Backend
         let ids = Array(activeTorrentIDs)
         activeTorrentIDs.removeAll()
@@ -670,6 +716,7 @@ final class RqbitManager {
     func stopServer() {
         stateLock.lock()
         prepareToken &+= 1
+        isStopped = true
         let proc = serverProc
         serverProc = nil
         didPurgeOnBoot = false

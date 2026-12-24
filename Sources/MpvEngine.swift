@@ -183,7 +183,7 @@ final class MpvEngine {
         // Movist-style crisp white borderless subtitles + Vietnamese/English priority
         setOption("sub-auto", "fuzzy")
         setOption("slang", "vi,vie,en,eng")
-        setOption("alang", "en,eng,vi,vie,ja,jpn,ko,kor")
+        setOption("alang", "vi,vie,en,eng,ja,jpn,ko,kor")
         setOption("sub-font", "SF Pro Display")
         setOption("sub-font-size", "44")
         setOption("sub-color", "#FFFFFFFF")

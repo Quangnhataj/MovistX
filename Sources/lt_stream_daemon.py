@@ -13,6 +13,7 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import shutil
 import signal
 import sys
@@ -188,6 +189,107 @@ class TorrentEntry:
             self.prev_hot_pieces = new_hot
 
 
+SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub"}
+VI_FILE = re.compile(r"(?:^|[._ \-\[\(/])(?:vie|vi|vn|viet|vietnamese|vietsub)(?:[\]\)])?(?:[._\-](?:forced|sdh|cc))?$|vietnam|vietsub", re.I)
+VI_NAME = re.compile(r"viet|vi\u1ec7t|l\u1ed3ng ti\u1ebfng|thuy\u1ebft minh", re.I)
+
+
+def _vint(buf: bytes, pos: int, keep_marker: bool):
+    """EBML variable-length integer -> (value, next_pos). Value None means 'unknown size'."""
+    first = buf[pos]
+    length = 9 - first.bit_length()
+    if first == 0 or pos + length > len(buf):
+        raise IndexError
+    value = first if keep_marker else first & ((1 << (8 - length)) - 1)
+    for byte in buf[pos + 1:pos + length]:
+        value = value << 8 | byte
+    if not keep_marker and value == (1 << (7 * length)) - 1:
+        value = None
+    return value, pos + length
+
+
+def _elements(buf: bytes, pos: int, end: int):
+    while pos < end:
+        eid, pos = _vint(buf, pos, True)
+        size, pos = _vint(buf, pos, False)
+        stop = None if size is None else pos + size
+        yield eid, pos, stop
+        if stop is None:
+            return
+        pos = stop
+
+
+def mkv_vietnamese(buf: bytes):
+    """(has_vi_audio, has_vi_sub) from the head of a Matroska file, or None if Tracks is not in `buf` yet."""
+    try:
+        for eid, start, stop in _elements(buf, 0, len(buf)):
+            if eid != 0x18538067:  # Segment
+                continue
+            for cid, cstart, cstop in _elements(buf, start, len(buf)):
+                if cid != 0x1654AE6B:  # Tracks
+                    continue
+                if cstop is None or cstop > len(buf):
+                    return None
+                audio = subs = False
+                for tid, tstart, tstop in _elements(buf, cstart, cstop):
+                    if tid != 0xAE:
+                        continue
+                    f = {i: buf[a:b] for i, a, b in _elements(buf, tstart, tstop)}
+                    kind = int.from_bytes(f.get(0x83, b""), "big")
+                    lang = f.get(0x22B59D) or f.get(0x22B59C, b"eng")
+                    lang = lang.rstrip(b"\0").decode("ascii", "replace").lower().split("-")[0]
+                    vi = lang in ("vi", "vie") or bool(VI_NAME.search(f.get(0x536E, b"").decode("utf-8", "replace")))
+                    audio |= vi and kind == 2
+                    subs |= vi and kind == 17
+                return audio, subs
+    except IndexError:
+        pass
+    return None
+
+
+LOCAL_EXTS = {".mkv", ".webm"}
+LOCAL_READ = 4 * 1024 * 1024
+LOCAL_MAX_FILES = 5000
+
+
+def scan_local_folder(folder: str) -> dict:
+    """Duyệt thư mục máy, đọc 4MB đầu mỗi file .mkv/.webm, dò track Việt."""
+    if not folder or not os.path.isdir(folder):
+        return {"error": "thư mục không tồn tại", "path": folder, "files": []}
+    files = []
+    seen = 0
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in sorted(names):
+            if seen >= LOCAL_MAX_FILES:
+                break
+            if os.path.splitext(name)[1].lower() not in LOCAL_EXTS:
+                continue
+            seen += 1
+            full = os.path.join(root, name)
+            try:
+                with open(full, "rb") as fh:
+                    buf = fh.read(LOCAL_READ)
+                size = os.path.getsize(full)
+            except OSError:
+                continue
+            found = mkv_vietnamese(buf)
+            files.append({
+                "path": full,
+                "name": name,
+                "dir": os.path.relpath(root, folder),
+                "size": size,
+                "vi_audio": bool(found and found[0]),
+                "vi_sub": bool(found and found[1]),
+                "known": found is not None,
+            })
+        if seen >= LOCAL_MAX_FILES:
+            break
+    # Lồng tiếng lên trước, rồi sub Việt, rồi tên.
+    files.sort(key=lambda f: (not f["vi_audio"], not f["vi_sub"], f["name"].lower()))
+    return {"path": folder, "truncated": seen >= LOCAL_MAX_FILES, "files": files}
+
+
 class LT3Engine:
     def __init__(self, state_dir: str, cache_dir: str):
         self.state_dir = state_dir
@@ -214,6 +316,8 @@ class LT3Engine:
             "connection_speed": 200,
             "connections_limit": 200,
             "peer_connect_timeout": 3,
+            "close_redundant_connections": False,
+            "min_reconnect_time": 1,
             "request_timeout": 5,
             "piece_timeout": 4,
             "inactivity_timeout": 20,
@@ -247,6 +351,9 @@ class LT3Engine:
         self.lock = threading.Lock()
         self.next_id = 1
         self.entries: dict[int, TorrentEntry] = {}
+        self.probes: dict[str, TorrentEntry] = {}
+        self.probe_dir = os.path.join(self.state_dir, "probe")
+        shutil.rmtree(self.probe_dir, ignore_errors=True)
         self.stopping = False
         self.alert_thread = threading.Thread(target=self._alert_loop, daemon=True)
         self.alert_thread.start()
@@ -268,7 +375,7 @@ class LT3Engine:
                         read_alerts.append(a)
                 if should_wake or read_alerts:
                     with self.lock:
-                        snapshot = list(self.entries.values())
+                        snapshot = list(self.entries.values()) + list(self.probes.values())
                     for a in read_alerts:
                         for e in snapshot:
                             if e.handle == a.handle:
@@ -311,7 +418,82 @@ class LT3Engine:
             return max(vids, key=lambda i: fs.file_size(i))
         return max(range(n), key=lambda i: fs.file_size(i))
 
+    def probe(self, magnet: str, preferred_idx=None, timeout: float = 25.0) -> dict:
+        """Look for Vietnamese audio/subtitles by reading only the file list and the MKV header."""
+        result = {"audio": False, "sub": False, "external": False, "known": False}
+        params = lt.parse_magnet_uri(magnet)
+        key = str(params.info_hashes.get_best())
+        save_dir = os.path.join(self.probe_dir, key)
+        with self.lock:
+            # never touch a torrent that is playing or already being probed
+            if key in self.probes or self.ses.find_torrent(params.info_hashes.get_best()).is_valid():
+                return result
+            params.trackers = list(dict.fromkeys(list(params.trackers) + FAST_TRACKERS))
+            params.save_path = save_dir
+            params.flags |= lt.torrent_flags.default_dont_download
+            entry = TorrentEntry(0, self.ses.add_torrent(params), save_dir, 0, "", 0, 0, 1, 0)
+            self.probes[key] = entry
+        h = entry.handle
+        deadline = time.monotonic() + timeout
+        try:
+            while not h.status().has_metadata:
+                if entry.closed or time.monotonic() > deadline:
+                    return result
+                time.sleep(0.1)
+            ti = h.torrent_file()
+            fs = ti.orig_files() if hasattr(ti, "orig_files") else ti.files()
+            idx = self._pick_video_file(fs, preferred_idx)
+            video = fs.file_path(idx)
+            stem = os.path.splitext(os.path.basename(video))[0].lower()
+            episodic = sum(os.path.splitext(fs.file_path(i))[1].lower() in VIDEO_EXTS for i in range(fs.num_files())) > 1
+            for i in range(fs.num_files()):
+                name, ext = os.path.splitext(fs.file_path(i))
+                if ext.lower() in SUB_EXTS and VI_FILE.search(name) and (not episodic or stem in name.lower()):
+                    result.update(sub=True, external=True)
+            if not video.lower().endswith((".mkv", ".webm")):
+                return result
+            offset, piece_len = fs.file_offset(idx), ti.piece_length()
+            data, have = b"", offset // piece_len
+            for limit in (512 * 1024, 4 * 1024 * 1024):
+                want = range(have, (offset + min(limit, fs.file_size(idx)) - 1) // piece_len + 1)
+                for piece in want:
+                    h.piece_priority(piece, 7)
+                    h.set_piece_deadline(piece, 0)
+                for piece in want:
+                    while not h.have_piece(piece):
+                        if entry.closed or time.monotonic() > deadline:
+                            return result
+                        time.sleep(0.05)
+                    buf = entry.read_piece_bytes(piece, timeout=max(1.0, deadline - time.monotonic()))
+                    if not buf:
+                        return result
+                    data += buf[max(0, offset - piece * piece_len):]
+                    have = piece + 1
+                found = mkv_vietnamese(data)
+                if found:
+                    result.update(audio=found[0], sub=result["sub"] or found[1], known=True)
+                    if found[1]:
+                        result["external"] = False
+                    break
+            return result
+        finally:
+            self._end_probe(key, entry)
+
+    def _end_probe(self, key: str, entry: TorrentEntry) -> None:
+        with self.lock:
+            if self.probes.get(key) is not entry:
+                return
+            del self.probes[key]
+            entry.closed = True
+            try:
+                self.ses.remove_torrent(entry.handle, lt.session.delete_files)
+            except Exception:
+                pass
+        shutil.rmtree(entry.save_dir, ignore_errors=True)
+
     def add_magnet(self, magnet: str, preferred_idx=None) -> TorrentEntry:
+        for key, probe in list(self.probes.items()):
+            self._end_probe(key, probe)
         self.wipe_all()
 
         with self.lock:
@@ -430,11 +612,17 @@ class LT3Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/health" or path == "/torrents":
             with ENGINE.lock:
                 items = [{"id": e.tid, "file": os.path.basename(e.file_path)} for e in ENGINE.entries.values()]
             self._send_json(200, {"engine": "libtorrent-lt3", "version": lt.__version__, "torrents": items})
+            return
+
+        if path == "/scan-local":
+            folder = (qs.get("path") or [""])[0]
+            self._send_json(200, scan_local_folder(folder))
             return
 
         if path.startswith("/stream/"):
@@ -498,6 +686,16 @@ class LT3Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True})
             except Exception as e:
                 self._send_json(400, {"error": str(e)})
+            return
+
+        if path == "/probe":
+            try:
+                pref = int(qs["file_idx"][0]) if "file_idx" in qs else None
+                timeout = float(qs["timeout"][0]) if "timeout" in qs else 25.0
+                timeout = max(2.0, min(25.0, timeout))
+                self._send_json(200, ENGINE.probe(raw.decode("utf-8", errors="replace").strip(), pref, timeout))
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
             return
 
         if path == "/wipe":

@@ -44,6 +44,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     private var currentCatalogTitle = ""
     private var pausedByCatalog = false
     private var loadGeneration: UInt64 = 0
+    private var isResolvingStream = false // keeps the connect status visible while mpv is still idle
+    private var isCurrentFileLoaded = false
 
     init() {
         self.videoView = VideoLayerView(engine: engine)
@@ -140,8 +142,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             toastView.topAnchor.constraint(equalTo: content.topAnchor, constant: 62)
         ])
 
-        catalogView.onPlayCatalogStream = { [weak self] stream, imdbId, mediaType, videoId, displayTitle in
-            self?.playCatalogStream(stream: stream, imdbId: imdbId, mediaType: mediaType, videoId: videoId, displayTitle: displayTitle)
+        catalogView.onPlayCatalogStream = { [weak self] stream, imdbId, mediaType, videoId, displayTitle, dub in
+            self?.playCatalogStream(stream: stream, imdbId: imdbId, mediaType: mediaType, videoId: videoId, displayTitle: displayTitle, dub: dub)
         }
         catalogView.onPlayURL = { [weak self] target in
             self?.openTarget(target)
@@ -154,6 +156,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         }
         catalogView.onCleanCache = { [weak self] in
             RqbitManager.shared.dropAllTorrents()
+            self?.cancelPendingResolve()
             let mb = AppDelegate.clearStremioCache(notify: true)
             DispatchQueue.main.async {
                 self?.toastView.show(mb > 0 ? String(format: "Đã dọn %.1f MB cache", mb) : "Đã dọn cache rqbit (0B)")
@@ -163,12 +166,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         topInfoPill.isHidden = true
     }
 
+    /// dropAllTorrents() silences a pending prepare, so restore the UI here.
+    private func cancelPendingResolve() {
+        guard isResolvingStream else { return }
+        loadGeneration &+= 1
+        isResolvingStream = false
+        topInfoPill.isHidden = true
+        if engine.snapshotState().isIdle { catalogView.isHidden = false }
+    }
+
     func openTarget(_ target: String, startSeconds: Double? = nil) {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         loadGeneration &+= 1
         pendingOnlineSubPath = nil
+        isResolvingStream = false
+        isCurrentFileLoaded = false
         currentCatalogTitle = ""
         MovistWelcomeCard.recordRecent(trimmed)
         catalogView.reloadRecents()
@@ -232,6 +246,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         loadGeneration &+= 1
         let gen = loadGeneration
         let cleanHash = infoHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        isResolvingStream = true
+        isCurrentFileLoaded = false
 
         topInfoPill.isHidden = false
         topInfoPill.alphaValue = 1.0
@@ -253,6 +269,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             ) { [weak self] streamURL in
                 DispatchQueue.main.async {
                     guard let self, self.loadGeneration == gen else { return }
+                    self.isResolvingStream = false
                     guard let streamURL else {
                         self.catalogView.isHidden = false
                         self.topInfoPill.isHidden = true
@@ -273,6 +290,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
                 DispatchQueue.main.async {
                     guard let self, self.loadGeneration == gen else { return }
                     if let directURL {
+                        self.isResolvingStream = false
                         self.topInfoPill.setText("CDN trực tiếp · Đang nạp…")
                         self.engine.load(directURL, startSeconds: startSeconds)
                         self.window?.makeFirstResponder(self.videoView)
@@ -292,7 +310,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         imdbId: String,
         mediaType: String,
         videoId: String,
-        displayTitle: String
+        displayTitle: String,
+        dub: Bool = false
     ) {
         pendingOnlineSubPath = nil
         didAttachOnlineSubForCurrentFile = false
@@ -300,15 +319,51 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         pausedByCatalog = false
         currentCatalogTitle = displayTitle
 
-        CatalogService.shared.fetchBestEnglishSubtitle(
-            type: mediaType,
-            videoId: videoId,
-            releaseHint: stream.filename
-        ) { [weak self] subPath in
-            guard let self, let subPath else { return }
-            DispatchQueue.main.async {
-                self.pendingOnlineSubPath = subPath
-                if !self.engine.snapshotState().isIdle {
+        // Nguồn Việt phát trực tiếp (m3u8): mở thẳng, không qua rqbit P2P.
+        if let direct = stream.directURL, stream.infoHash.isEmpty {
+            catalogView.isHidden = true
+            window?.title = displayTitle
+            if stream.externalOnly == true {
+                // Link nhúng (StreamC…) chỉ mở được bằng trình duyệt ngoài.
+                if let url = URL(string: direct) { NSWorkspace.shared.open(url) }
+                catalogView.isHidden = false
+                return
+            }
+            // Stream Việt đã có sub/lồng tiếng gắn sẵn → không chồng sub Anh.
+            let vnSource = stream.viDub == true || stream.viSub == true || dub == true
+            if !vnSource {
+                let gen = loadGeneration &+ 1
+                CatalogService.shared.fetchBestEnglishSubtitle(
+                    type: mediaType,
+                    videoId: videoId,
+                    releaseHint: stream.filename
+                ) { [weak self] subPath in
+                    guard let self, let subPath else { return }
+                    DispatchQueue.main.async {
+                        guard self.loadGeneration == gen else { return }
+                        self.pendingOnlineSubPath = subPath
+                        self.attachOnlineSubIfNeeded()
+                    }
+                }
+            }
+            engine.load(direct, startSeconds: 0)
+            window?.makeFirstResponder(videoView)
+            showHud()
+            return
+        }
+
+        let subGeneration = loadGeneration &+ 1 // value resolveAndLoadTorrent assigns below
+        let skipEnglishSub = stream.viDub == true || stream.viSub == true || (dub == true && stream.directURL != nil)
+        if !skipEnglishSub {
+            CatalogService.shared.fetchBestEnglishSubtitle(
+                type: mediaType,
+                videoId: videoId,
+                releaseHint: stream.filename
+            ) { [weak self] subPath in
+                guard let self, let subPath else { return }
+                DispatchQueue.main.async {
+                    guard self.loadGeneration == subGeneration else { return }
+                    self.pendingOnlineSubPath = subPath
                     self.attachOnlineSubIfNeeded()
                 }
             }
@@ -532,6 +587,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     private func updateTopPillVisibility(state: MpvPlaybackState) {
+        if isResolvingStream { return }
         if state.isIdle {
             topInfoPill.isHidden = true
             return
@@ -589,6 +645,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     func mpvDidLoadFile() {
+        // A previous file can finish loading while the next one is still resolving
+        isCurrentFileLoaded = !isResolvingStream
         let st = engine.snapshotState()
         resizeToVideoAspectIfNeeded(state: st)
         updateTopPillVisibility(state: st)
@@ -599,7 +657,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     private func attachOnlineSubIfNeeded() {
-        guard !didAttachOnlineSubForCurrentFile,
+        guard isCurrentFileLoaded, !didAttachOnlineSubForCurrentFile,
               let subPath = pendingOnlineSubPath else { return }
         let subTracks = engine.listTracks().filter { $0.type == "sub" }
         let hasTextSub = subTracks.contains { $0.isTextSubtitle }
@@ -624,6 +682,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     func mpvDidEndFile(reason: Int, errorCode: Int, errorText: String?) {
+        isCurrentFileLoaded = false
         let st = engine.snapshotState()
         lastLookaheadFedKey = ""
         isBilingualModeActive = false
@@ -872,6 +931,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             },
             onCleanNow: { [weak self] in
                 RqbitManager.shared.dropAllTorrents()
+                self?.cancelPendingResolve()
                 let mb = AppDelegate.clearStremioCache(notify: true)
                 self?.toastView.show(mb > 0 ? String(format: "Đã dọn %.1f MB cache", mb) : "Đã dọn cache rqbit (0B)")
             },
