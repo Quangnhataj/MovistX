@@ -191,6 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ application: NSApplication) -> NSApplication.TerminateReply {
+        mainWindowController?.saveResumePosition()
         // Unblock active local HTTP reads first, then cleanly destroy mpv handle
         RqbitManager.shared.dropAllTorrents()
         RqbitManager.shared.stopServer()

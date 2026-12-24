@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
-APP_OUT="$HOME/Applications/MovistX.app"
+APP_OUT="${APP_OUT:-$HOME/Applications/MovistX.app}"
 IINA_FW="/Applications/IINA.app/Contents/Frameworks"
 
 if [ ! -f "$IINA_FW/libmpv.2.dylib" ]; then

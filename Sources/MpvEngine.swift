@@ -137,8 +137,9 @@ final class MpvEngine {
         setOption("gpu-hwdec-interop", "auto")
         setOption("tone-mapping", "hable")
         setOption("hdr-compute-peak", "no")
-        setOption("target-prim", "auto")
-        setOption("target-trc", "auto")
+        // Must match the Display P3 colorspace set on the video layer
+        setOption("target-prim", "display-p3")
+        setOption("target-trc", "srgb")
         setOption("framedrop", "vo")
         setOption("video-sync", "audio")
         // Clean Open-GOP HEVC decode without multi-second hr-seek stalls or gray corrupted frames
@@ -168,7 +169,7 @@ final class MpvEngine {
 
         // Balanced 60s 4K readahead cushion & instant keyframe range seeking
         setOption("stream-buffer-size", "512KiB")
-        setOption("cache", "yes")
+        setOption("cache", "auto") // network only; local files need no RAM cache
         setOption("demuxer-seekable-cache", "yes")
         setOption("cache-pause", "yes")
         setOption("cache-pause-initial", "no")
@@ -198,6 +199,9 @@ final class MpvEngine {
 
         // Let AppKit drive audio/OSD natively without mpv OSC clutter
         setOption("osc", "no")
+        if let vol = UserDefaults.standard.object(forKey: "MovistXVolume") as? Double {
+            setOption("volume", String(vol))
+        }
         setOption("osd-level", "0")
 
         let initRc = mpv_initialize(handle)
@@ -457,6 +461,8 @@ final class MpvEngine {
                     self.state.isIdle = false
                     self.state.isBuffering = true
                     self.state.currentSubText = ""
+                    self.state.timePos = 0
+                    self.state.duration = 0
                     self.didLogFirstFrame = false
                     let target = self.currentTarget
                     self.stateLock.unlock()

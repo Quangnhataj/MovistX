@@ -10,7 +10,7 @@ final class MpvOpenGLLayer: CAOpenGLLayer {
 
     override init() {
         super.init()
-        isAsynchronous = true
+        isAsynchronous = false // draw only when mpv has a new frame
         isOpaque = true
         needsDisplayOnBoundsChange = true
         if let p3 = CGColorSpace(name: CGColorSpace.displayP3) {
@@ -23,7 +23,7 @@ final class MpvOpenGLLayer: CAOpenGLLayer {
         if let other = layer as? MpvOpenGLLayer {
             self.engine = other.engine
         }
-        isAsynchronous = true
+        isAsynchronous = false // draw only when mpv has a new frame
         isOpaque = true
         needsDisplayOnBoundsChange = true
         if let p3 = CGColorSpace(name: CGColorSpace.displayP3) {

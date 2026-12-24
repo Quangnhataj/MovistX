@@ -5,6 +5,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
     private let webView: WKWebView
     private var isPageLoaded = false
     private var gridScanRunning = false
+    private var searchSeq = 0
     private var pendingRecents: [String] = []
     private var pendingResume: (available: Bool, title: String) = (false, "")
     private var viHits: [VietnameseHit] = CatalogService.shared.loadVietnameseHits()
@@ -52,6 +53,10 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "movistx")
     }
 
+    func focus() {
+        window?.makeFirstResponder(webView)
+    }
+
     func reloadRecents() {
         let list = UserDefaults.standard.stringArray(forKey: MovistWelcomeCard.recentKey) ?? []
         pendingRecents = list
@@ -96,10 +101,13 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             loadCatalog(type: type)
         case "search":
             let query = (body["query"] as? String) ?? ""
+            searchSeq += 1
+            let seq = searchSeq
             CatalogService.shared.searchCatalog(query: query) { [weak self] result in
+                guard self?.searchSeq == seq else { return } // a newer search superseded this one
                 switch result {
                 case .success(let items):
-                    self?.pushJSONToJS(fn: "window.mxSetGrid", encodable: items)
+                    self?.pushGrid(items, tag: "search")
                 case .failure(let err):
                     self?.webView.evaluateJavaScript("window.mxSetGridError(\(Self.jsEscape(err.localizedDescription)));", completionHandler: nil)
                 }
@@ -307,11 +315,18 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
         CatalogService.shared.fetchCatalog(type: type) { [weak self] result in
             switch result {
             case .success(let items):
-                self?.pushJSONToJS(fn: "window.mxSetGrid", encodable: items)
+                self?.pushGrid(items, tag: type)
             case .failure(let err):
                 self?.webView.evaluateJavaScript("window.mxSetGridError(\(Self.jsEscape(err.localizedDescription)));", completionHandler: nil)
             }
         }
+    }
+
+    private func pushGrid<T: Encodable>(_ items: T, tag: String) {
+        guard isPageLoaded,
+              let data = try? JSONEncoder().encode(items),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.mxSetGrid(\(json), \(Self.jsEscape(tag)));", completionHandler: nil)
     }
 
     private func pushJSONToJS<T: Encodable>(fn: String, encodable: T) {
@@ -359,8 +374,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             position: sticky; top: 0; z-index: 20;
             display: flex; align-items: center; gap: 14px;
             padding: 12px 22px 12px 84px;
-            background: rgba(11, 13, 18, 0.86);
-            backdrop-filter: blur(22px);
+            background: var(--bg);
             border-bottom: 1px solid var(--border);
           }
           .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; letter-spacing: -0.2px; }
@@ -374,7 +388,9 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             padding: 6px 13px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;
           }
           .tab.active { background: rgba(255,255,255,0.13); color: #fff; }
-          .search-wrap { flex: 1; max-width: 340px; }
+          .search-wrap { flex: 1; min-width: 170px; max-width: 340px; }
+          .tab, .btn, .brand { white-space: nowrap; }
+          @media (max-width: 1300px) { .brand-badge, .actions .btn.primary { display: none; } }
           .search {
             width: 100%; background: rgba(255,255,255,0.07); color: #fff;
             border: 1px solid var(--border); border-radius: 10px;
@@ -400,13 +416,14 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
           .card {
             background: var(--card); border: 1px solid var(--border); border-radius: 12px;
             overflow: hidden; cursor: pointer; transition: transform .16s ease, border-color .16s ease;
+            content-visibility: auto; contain-intrinsic-size: auto 290px;
           }
           .card:hover { transform: translateY(-3px) scale(1.015); border-color: rgba(255,255,255,0.28); background: var(--card-hover); }
           .poster-box { position: relative; aspect-ratio: 2/3; background: #161b26; overflow: hidden; }
           .poster-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
           .rating-pill {
             position: absolute; top: 8px; right: 8px;
-            background: rgba(10,12,18,0.82); backdrop-filter: blur(8px);
+            background: rgba(10,12,18,0.88);
             border: 1px solid rgba(255,255,255,0.14);
             color: #fbbf24; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
           }
@@ -437,7 +454,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
 
           .modal-bg {
             position: fixed; inset: 0; z-index: 40; display: none;
-            background: rgba(6,8,12,0.82); backdrop-filter: blur(18px);
+            background: rgba(6,8,12,0.93);
             padding: 26px; overflow-y: auto;
           }
           .modal {
@@ -625,7 +642,10 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             document.getElementById('recentPanel').style.display = isRecent ? 'block' : 'none';
             document.getElementById('viPanel').style.display = isVi ? 'block' : 'none';
             document.getElementById('localPanel').style.display = isLocal ? 'block' : 'none';
-            if (!hideGrid) {
+            document.getElementById('searchBox').value = '';
+            if (!hideGrid && gridCache[tab]) {
+              showGrid(gridCache[tab]);
+            } else if (!hideGrid) {
               document.getElementById('grid').innerHTML = '';
               document.getElementById('gridStatus').textContent = 'Đang tải kho phim…';
               post({ action: 'loadCatalog', type: tab });
@@ -656,8 +676,19 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
 
           let lastGrid = { items: [] };
           let viDubIds = new Set();
+          const VI_PILL = '<div class="rating-pill vi-pill" style="left:8px;right:auto;background:rgba(34,197,94,0.92);color:#052e16;border-color:rgba(34,197,94,0.7)">🇻🇳 Lồng tiếng</div>';
 
-          window.mxSetGrid = function(items) {
+          const gridCache = {};
+          window.mxSetGrid = function(items, tag) {
+            const q = document.getElementById('searchBox').value.trim();
+            if (tag === 'search') { if (!q) return; }
+            else {
+              if (items && items.length) gridCache[tag] = items;
+              if (q || tag !== currentTab) return;
+            }
+            showGrid(items);
+          };
+          function showGrid(items) {
             lastGrid.items = items || [];
             renderGrid();
             if (lastGrid.items.length) {
@@ -680,10 +711,10 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             }
             st.style.display = 'none';
             grid.innerHTML = items.map(it => `
-              <div class="card" onclick='openItem(${JSON.stringify(it.type)}, ${JSON.stringify(it.id)})'>
+              <div class="card" data-id="${esc(it.id)}" onclick='openItem(${JSON.stringify(it.type)}, ${JSON.stringify(it.id)})'>
                 <div class="poster-box">
-                  ${it.poster ? `<img loading="lazy" src="${esc(it.poster)}">` : ''}
-                  ${viDubIds.has(it.id) ? '<div class="rating-pill" style="left:8px;right:auto;background:rgba(34,197,94,0.92);color:#052e16;border-color:rgba(34,197,94,0.7)">🇻🇳 Lồng tiếng</div>' : ''}
+                  ${it.poster ? `<img loading="lazy" decoding="async" src="${esc(it.poster)}">` : ''}
+                  ${viDubIds.has(it.id) ? VI_PILL : ''}
                   ${it.rating ? `<div class="rating-pill">★ ${esc(it.rating)}</div>` : ''}
                 </div>
                 <div class="card-meta">
@@ -696,7 +727,11 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
 
           window.mxSetViDubIds = function(ids) {
             viDubIds = new Set(ids || []);
-            if (lastGrid.items.length && currentTab !== 'recent' && currentTab !== 'vi') renderGrid();
+            // add badges in place so posters don't reload
+            document.querySelectorAll('#grid .card').forEach(c => {
+              if (!viDubIds.has(c.dataset.id) || c.querySelector('.vi-pill')) return;
+              c.querySelector('.poster-box').insertAdjacentHTML('beforeend', VI_PILL);
+            });
           };
 
           // ---- Phim của tôi (file .mkv/.webm trong máy) ----
@@ -770,7 +805,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             grid.innerHTML = viHits.map((h, i) => `
               <div class="card">
                 <div class="poster-box" onclick='openItem(${JSON.stringify(h.item.type)}, ${JSON.stringify(h.item.id)})'>
-                  ${h.item.poster ? `<img loading="lazy" src="${esc(h.item.poster)}">` : ''}
+                  ${h.item.poster ? `<img loading="lazy" decoding="async" src="${esc(h.item.poster)}">` : ''}
                   <div class="rating-pill" style="color:#86efac">🇻🇳 VI</div>
                 </div>
                 <div class="card-meta">
@@ -973,6 +1008,26 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             });
           }
 
+          document.addEventListener('keydown', e => {
+            const modal = document.getElementById('modalBg');
+            if (e.key === 'Escape') {
+              if (modal.style.display === 'block') { e.preventDefault(); closeModal(); }
+              else if (document.getElementById('resumeBtn').style.display !== 'none') { e.preventDefault(); post({ action: 'resume' }); }
+            } else if (e.metaKey && e.key === 'f') {
+              e.preventDefault();
+              closeModal();
+              document.getElementById('searchBox').focus();
+            }
+          });
+
+          function recentLabel(item) {
+            if (item.startsWith('magnet:')) {
+              const dn = new URLSearchParams(item.slice(item.indexOf('?') + 1)).get('dn');
+              if (dn) return dn;
+            }
+            return item.startsWith('/') ? item.split('/').pop() : item;
+          }
+
           function playManualUrl() {
             const val = document.getElementById('manualUrl').value.trim();
             if (!val) return;
@@ -987,7 +1042,7 @@ final class MovistCatalogView: NSView, WKScriptMessageHandler, WKNavigationDeleg
             }
             box.innerHTML = list.map(item => `
               <div class="recent-item" onclick='post({action:"playURL", url:${JSON.stringify(item)}})'>
-                <span>▶ ${esc(item)}</span>
+                <span>▶ ${esc(recentLabel(item))}</span>
                 <span style="color:#60a5fa;font-size:11.5px">Mở lại</span>
               </div>
             `).join('');

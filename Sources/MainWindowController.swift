@@ -1,6 +1,26 @@
 import Cocoa
 import UniformTypeIdentifiers
 
+/// Playback positions that survive app restarts.
+enum ResumeStore {
+    private static let key = "MovistXResume" // [id: [position, savedAt]]
+
+    static func position(for ids: [String]) -> Double? {
+        let all = UserDefaults.standard.dictionary(forKey: key) as? [String: [Double]] ?? [:]
+        return ids.compactMap { all[$0] }.filter { $0.count == 2 }.max { $0[1] < $1[1] }?[0]
+    }
+
+    static func save(_ position: Double?, for ids: [String]) {
+        var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [Double]] ?? [:]
+        let now = Date().timeIntervalSince1970
+        for id in ids { all[id] = position.map { [$0, now] } }
+        while all.count > 200, let oldest = all.min(by: { ($0.value.last ?? 0) < ($1.value.last ?? 0) }) {
+            all[oldest.key] = nil
+        }
+        UserDefaults.standard.set(all, forKey: key)
+    }
+}
+
 final class MovistPlayerWindow: NSWindow {
     var onKeyEvent: ((NSEvent) -> Bool)?
 
@@ -46,6 +66,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     private var loadGeneration: UInt64 = 0
     private var isResolvingStream = false // keeps the connect status visible while mpv is still idle
     private var isCurrentFileLoaded = false
+    private var resumeIds: [String] = []        // ids of the file on screen
+    private var pendingResumeIds: [String] = [] // ids of the file being opened
+    private var pendingResumeAt: Double?
+    private var lastResumeSaveCFA: CFAbsoluteTime = 0
 
     init() {
         self.videoView = VideoLayerView(engine: engine)
@@ -175,10 +199,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         if engine.snapshotState().isIdle { catalogView.isHidden = false }
     }
 
+    func saveResumePosition() {
+        guard isCurrentFileLoaded, !resumeIds.isEmpty else { return }
+        let st = engine.snapshotState()
+        guard !st.isIdle, st.duration > 300, st.timePos > 30 else { return }
+        lastResumeSaveCFA = CFAbsoluteTimeGetCurrent()
+        let finished = st.timePos > st.duration * 0.95
+        ResumeStore.save(finished ? nil : st.timePos - 3, for: resumeIds)
+    }
+
+    /// Saves the outgoing file, then returns where the incoming one should start.
+    private func prepareResume(ids: [String], explicit: Double? = nil) -> Double? {
+        saveResumePosition()
+        resumeIds = []
+        pendingResumeIds = ids
+        pendingResumeAt = explicit == nil ? ResumeStore.position(for: ids) : nil
+        return explicit ?? pendingResumeAt
+    }
+
     func openTarget(_ target: String, startSeconds: Double? = nil) {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        let isMagnet = trimmed.lowercased().hasPrefix("magnet:")
+        let resumeId = isMagnet ? TorrentBridge.infoHash(from: trimmed).map { "bt:" + $0.lowercased() } : trimmed
+        let startAt = prepareResume(ids: resumeId.map { [$0] } ?? [], explicit: startSeconds)
         loadGeneration &+= 1
         pendingOnlineSubPath = nil
         isResolvingStream = false
@@ -206,7 +251,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
                 fileIdx: nil,
                 extraTrackers: trackers,
                 displayTitle: dnTitle,
-                startSeconds: startSeconds
+                startSeconds: startAt
             )
             return
         }
@@ -214,7 +259,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         topInfoPill.setText("Đang mở luồng…")
         topInfoPill.isHidden = false
         topInfoPill.alphaValue = 1.0
-        engine.load(trimmed, startSeconds: startSeconds)
+        engine.load(trimmed, startSeconds: startAt)
         window?.makeFirstResponder(videoView)
         showHud()
     }
@@ -313,6 +358,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         displayTitle: String,
         dub: Bool = false
     ) {
+        var ids = ["id:" + videoId]
+        if !stream.infoHash.isEmpty { ids.append("bt:" + stream.infoHash.lowercased()) }
+        let startAt = stream.externalOnly == true ? nil : prepareResume(ids: ids)
         pendingOnlineSubPath = nil
         didAttachOnlineSubForCurrentFile = false
         didAutoResizeForCurrentFile = false
@@ -329,10 +377,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
                 catalogView.isHidden = false
                 return
             }
+            // New load: invalidate any pending resolve and the outgoing file.
+            loadGeneration &+= 1
+            isResolvingStream = false
+            isCurrentFileLoaded = false
             // Stream Việt đã có sub/lồng tiếng gắn sẵn → không chồng sub Anh.
             let vnSource = stream.viDub == true || stream.viSub == true || dub == true
             if !vnSource {
-                let gen = loadGeneration &+ 1
+                let gen = loadGeneration
                 CatalogService.shared.fetchBestEnglishSubtitle(
                     type: mediaType,
                     videoId: videoId,
@@ -346,7 +398,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
                     }
                 }
             }
-            engine.load(direct, startSeconds: 0)
+            engine.load(direct, startSeconds: startAt ?? 0)
             window?.makeFirstResponder(videoView)
             showHud()
             return
@@ -383,13 +435,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             fileIdx: stream.fileIdx,
             extraTrackers: stream.extraTrackers,
             displayTitle: displayTitle,
-            startSeconds: nil
+            startSeconds: startAt
         )
     }
 
     func toggleCatalog() {
         let st = engine.snapshotState()
         if catalogView.isHidden {
+            saveResumePosition()
             if !st.isIdle && !st.isPaused {
                 engine.togglePause()
                 pausedByCatalog = true
@@ -403,6 +456,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
             controlBar.isHidden = true
             topInfoPill.isHidden = true
             NSCursor.setHiddenUntilMouseMoves(false)
+            catalogView.focus()
         } else if !st.isIdle {
             catalogView.isHidden = true
             if pausedByCatalog && engine.snapshotState().isPaused {
@@ -647,6 +701,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     func mpvDidLoadFile() {
         // A previous file can finish loading while the next one is still resolving
         isCurrentFileLoaded = !isResolvingStream
+        if isCurrentFileLoaded {
+            resumeIds = pendingResumeIds
+            if let at = pendingResumeAt, at > 0 {
+                toastView.show(String(format: "Xem tiếp từ %d:%02d", Int(at) / 60, Int(at) % 60), duration: 2.5)
+            }
+            pendingResumeAt = nil
+        }
         let st = engine.snapshotState()
         resizeToVideoAspectIfNeeded(state: st)
         updateTopPillVisibility(state: st)
@@ -682,6 +743,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     func mpvDidEndFile(reason: Int, errorCode: Int, errorText: String?) {
+        saveResumePosition()
         isCurrentFileLoaded = false
         let st = engine.snapshotState()
         lastLookaheadFedKey = ""
@@ -710,6 +772,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     func mpvPropertyChanged(name: String, state: MpvPlaybackState) {
+        if name == "pause" || (name == "time-pos" && CFAbsoluteTimeGetCurrent() - lastResumeSaveCFA > 10) {
+            saveResumePosition()
+        }
+        if name == "volume" { UserDefaults.standard.set(state.volume, forKey: "MovistXVolume") }
         let isFS = window?.styleMask.contains(.fullScreen) == true
         if isHudVisible || name == "pause" || name == "duration" || name == "mute" || name == "volume" {
             controlBar.update(state: state, isFullScreen: isFS)
@@ -960,6 +1026,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let chars = (event.charactersIgnoringModifiers ?? "").lowercased()
 
+        // In the catalog, plain keys must not drive the hidden player.
+        if !catalogView.isHidden && !mods.contains(.command) && event.keyCode != 53 { return false }
+
         switch event.keyCode {
         case 49: // Space
             controlBarDidTogglePlay()
@@ -1085,6 +1154,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, MpvEngin
     }
 
     func windowWillClose(_ notification: Notification) {
+        saveResumePosition()
         hudHideTimer?.invalidate()
         stopBilingualSyncTimer()
         engine.shutdown()
