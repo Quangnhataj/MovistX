@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>MovistX</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111; color: #eee; font: 16px -apple-system, sans-serif; padding: env(safe-area-inset-top) 12px 40px; }
+  header { padding: 10px 0; }
+  input, select { width: 100%; padding: 10px 12px; border-radius: 10px; border: 0; background: #222; color: #eee; font-size: 16px; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  button { border: 0; border-radius: 10px; background: #2a2a2a; color: #eee; padding: 10px 14px; font-size: 15px; }
+  button.on { background: #3b82f6; }
+  #grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .card { min-width: 0; }
+  .card img { width: 100%; aspect-ratio: 2/3; object-fit: cover; border-radius: 8px; background: #222; }
+  .card div { font-size: 13px; margin-top: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .row { display: block; width: 100%; text-align: left; margin-top: 8px; overflow-wrap: anywhere; }
+  .head { margin: 16px 0 0; font-weight: 600; }
+  #msg { color: #999; margin: 12px 0; }
+  #player { position: fixed; inset: 0; background: #000; padding: 24px 12px; overflow: auto; }
+  video { width: 100%; max-height: 80vh; margin: 8px 0; }
+  form > * { margin-top: 8px; }
+  :focus-visible, .card:focus { outline: 4px solid #3b82f6; outline-offset: 2px; }
+  @media (min-width: 900px) {
+    body { font-size: 22px; padding: 0 48px 48px; }
+    #grid { grid-template-columns: repeat(7, 1fr); gap: 20px; }
+    input, select, button { font-size: 22px; }
+    .card div { font-size: 18px; }
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <form id="search"><input id="q" type="search" placeholder="Tìm phim…" enterkeyhint="search"></form>
+  <nav>
+    <button id="back" hidden>‹ Quay lại</button>
+    <button data-list="movie" class="on">Phim lẻ</button>
+    <button data-list="series">Phim bộ</button>
+    <button id="settings">Add-on</button>
+  </nav>
+</header>
+<div id="msg"></div>
+<div id="grid"></div>
+<div id="list"></div>
+<div id="player" hidden></div>
+<script src="addons.local.js"></script>
+<script>
+// Trình phát trung tính theo giao thức add-on của Stremio. Không kèm sẵn nguồn phim nào.
+const META = 'https://v3-cinemeta.strem.io';
+const $ = id => document.getElementById(id);
+let list = 'movie', stack = [], seq = 0;
+
+async function get(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('máy chủ trả lỗi ' + res.status);
+  return res.json();
+}
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+const row = (text, onclick) => el('button', { className: 'row', textContent: text, onclick });
+async function show(view) {
+  const mine = ++seq;
+  $('grid').replaceChildren(); $('list').replaceChildren(); $('msg').textContent = 'Đang tải…';
+  $('back').hidden = stack.length < 2;
+  try {
+    const render = await view();
+    if (mine !== seq) return;
+    $('msg').textContent = '';
+    render();
+    document.querySelector('#grid .card, #list .row, #list select')?.focus();
+  } catch (e) {
+    if (mine === seq) $('msg').textContent = 'Lỗi: ' + e.message;
+  }
+}
+function go(view) { stack.push(view); window.scrollTo(0, 0); show(view); }
+function home(view) { stack = []; go(view); }
+
+const addons = () => {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.addons || '[]'); } catch (e) { /* danh sách hỏng thì coi như trống */ }
+  return [...new Set([...(window.MOVISTX_ADDONS || []), ...saved])];
+};
+
+const catalogView = query => async () => {
+  let metas = [];
+  if (query) {
+    const q = encodeURIComponent(query);
+    const found = await Promise.all(['movie', 'series'].map(async type =>
+      ((await get(`${META}/catalog/${type}/top/search=${q}.json`)).metas || []).map(m => ({ ...m, type }))));
+    metas = found.flat();
+  } else {
+    metas = ((await get(`${META}/catalog/${list}/top.json`)).metas || []).map(m => ({ ...m, type: list }));
+  }
+  return () => {
+    if (!metas.length) $('msg').textContent = 'Không tìm thấy.';
+    for (const item of metas.slice(0, 56)) {
+      const card = el('div', { className: 'card', tabIndex: 0 },
+        el('img', { src: item.poster || '', loading: 'lazy', alt: '', onerror: e => e.target.removeAttribute('src') }),
+        el('div', { textContent: item.name }));
+      card.onclick = () => go(item.type === 'series' ? episodesView(item) : streamsView('movie', item.id, item.name));
+      $('grid').append(card);
+    }
+  };
+};
+
+const episodesView = item => async () => {
+  const { meta } = await get(`${META}/meta/series/${encodeURIComponent(item.id)}.json`);
+  const videos = (meta?.videos || []).filter(v => v.season > 0)
+    .sort((a, b) => a.season - b.season || (a.episode || a.number) - (b.episode || b.number));
+  return () => {
+    $('msg').textContent = item.name;
+    for (const v of videos) {
+      const label = `S${v.season} · Tập ${v.episode || v.number}`;
+      $('list').append(row(`${label} ${v.name || v.title || ''}`, () => go(streamsView('series', v.id, `${item.name} ${label}`))));
+    }
+  };
+};
+
+const streamsView = (type, id, name) => async () => {
+  const sources = addons();
+  const results = await Promise.all(sources.map(async url => {
+    try {
+      const base = url.replace(/\/manifest\.json.*$/, '');
+      return (await get(`${base}/stream/${type}/${encodeURIComponent(id)}.json`)).streams || [];
+    } catch (e) { return []; }
+  }));
+  const dub = /thuyết minh|thuyet minh|lồng|dubbed/i;
+  const text = s => `${s.name || ''} ${s.description || s.title || ''}`.replace(/\s+/g, ' ');
+  // Chỉ link HTTP phát thẳng được; torrent thô (infoHash) trình duyệt TV không tải được.
+  const playable = results.flat().filter(s => /^https?:/.test(s.url || ''))
+    .sort((a, b) => dub.test(text(b)) - dub.test(text(a)));
+  return () => {
+    if (!sources.length) {
+      $('msg').textContent = 'Chưa có add-on nguồn phim nào.';
+      $('list').append(row('Thêm add-on', () => go(settingsView)));
+      return;
+    }
+    $('msg').textContent = playable.length ? name : `${name}: add-on của bạn không có link phát thẳng cho phim này.`;
+    for (const s of playable)
+      $('list').append(row(`${dub.test(text(s)) ? '🎙 ' : ''}${text(s)}`, () => play(name, s.url)));
+  };
+};
+
+const settingsView = async () => () => {
+  $('msg').textContent = 'Dán link manifest.json của add-on bạn được phép dùng.';
+  const input = el('input', { type: 'url', placeholder: 'https://…/manifest.json' });
+  const form = el('form', {}, input, el('button', { textContent: 'Thêm' }));
+  form.onsubmit = e => {
+    e.preventDefault();
+    const url = input.value.trim();
+    if (!/^https?:\/\/.+\/manifest\.json/.test(url)) { $('msg').textContent = 'Link phải kết thúc bằng manifest.json'; return; }
+    localStorage.addons = JSON.stringify([...new Set([...addons(), url])]);
+    stack.pop(); go(settingsView);
+  };
+  $('list').append(form);
+  for (const url of addons())
+    $('list').append(row(`✕ ${new URL(url).host}`, () => {
+      localStorage.addons = JSON.stringify(addons().filter(a => a !== url));
+      stack.pop(); go(settingsView);
+    }));
+};
+
+function closePlayer() { $('player').replaceChildren(); $('player').hidden = true; }
+function play(title, src) {
+  const note = el('div', { textContent: title });
+  const video = el('video', { src, controls: true, autoplay: true, playsInline: true });
+  video.onerror = () => { note.textContent = 'Thiết bị này không phát được nguồn đó, thử nguồn khác.'; };
+  $('player').replaceChildren(note, video, el('button', { textContent: 'Đóng', onclick: closePlayer }));
+  $('player').hidden = false;
+  video.focus();
+}
+
+$('search').onsubmit = e => { e.preventDefault(); $('q').blur(); home(catalogView($('q').value.trim())); };
+$('back').onclick = () => { stack.pop(); window.scrollTo(0, 0); show(stack[stack.length - 1]); };
+$('settings').onclick = () => go(settingsView);
+for (const tab of document.querySelectorAll('[data-list]'))
+  tab.onclick = () => {
+    list = tab.dataset.list; $('q').value = '';
+    document.querySelectorAll('[data-list]').forEach(t => t.classList.toggle('on', t === tab));
+    home(catalogView(''));
+  };
+
+// ---- remote TV: mũi tên chọn ô, OK bấm, Back quay lại ----
+function move(dx, dy) {
+  const root = $('player').hidden ? document.body : $('player');
+  const nodes = [...root.querySelectorAll('input, select, button, .card, video')].filter(n => n.getClientRects().length);
+  const current = document.activeElement;
+  if (!nodes.includes(current)) return nodes[0]?.focus();
+  const centre = n => { const r = n.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  const [x, y] = centre(current);
+  let best, score = Infinity;
+  for (const node of nodes) {
+    const [nx, ny] = centre(node);
+    const along = (nx - x) * dx + (ny - y) * dy;
+    const across = Math.abs((nx - x) * dy) + Math.abs((ny - y) * dx);
+    if (node !== current && along > 5 && along + across * 3 < score) { score = along + across * 3; best = node; }
+  }
+  best?.focus();
+  best?.scrollIntoView({ block: 'center' });
+}
+document.addEventListener('keydown', e => {
+  const node = document.activeElement, code = e.keyCode;
+  if (code === 10009 || code === 27) { // 10009 = nút Return trên remote Samsung
+    e.preventDefault();
+    if (!$('player').hidden) closePlayer(); else if (stack.length > 1) $('back').click();
+    else window.tizen?.application.getCurrentApplication().exit();
+    return;
+  }
+  if (node?.tagName === 'VIDEO') {
+    if (code === 37 || code === 39) { e.preventDefault(); node.currentTime += code === 39 ? 10 : -10; return; }
+    if (code === 13 || code === 32 || code === 10252) { e.preventDefault(); node.paused ? node.play() : node.pause(); return; }
+  }
+  const arrows = { 37: [-1, 0], 38: [0, -1], 39: [1, 0], 40: [0, 1] };
+  if (arrows[code] && !(node?.tagName === 'INPUT' && (code === 37 || code === 39))) { e.preventDefault(); move(...arrows[code]); }
+  else if (code === 13 && node?.classList.contains('card')) node.click();
+});
+window.tizen?.tvinputdevice.registerKey('MediaPlayPause');
+home(catalogView(''));
+</script>
+</body>
+</html>
